@@ -1,0 +1,33 @@
+# Build & Python environments
+.build-venv/
+.venv/
+build/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+*.spec.bak
+version_info.txt
+
+# Local runtime state, secrets, and user configs
+api_key.txt
+manager_settings.json
+model_catalog_cache.json
+basalt_config*.json
+*.totals.json
+*.basalt
+*.log
+
+# Upstream Basalt engine files (never commit binaries/models)
+bin/
+models/
+serve/
+tools/
+data/
+docs/models/
+
+# Archives & OS metadata
+*.zip
+*.tar.gz
+.DS_Store
+Thumbs.db
