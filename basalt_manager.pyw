@@ -23,20 +23,30 @@ import webbrowser
 import zipfile
 
 APP_NAME = "Basalt Manager"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
+EXE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 
 
 def _resolve_app_dir() -> Path:
-    """Resolve the Basalt directory from --dir, frozen .exe folder, or script folder."""
+    """Resolve the Basalt directory from --dir, EXE_DIR (if it has basalt.exe), saved basalt_dir, or EXE_DIR."""
     args = sys.argv[1:]
     for i, a in enumerate(args):
         if a == "--dir" and i + 1 < len(args):
             return Path(args[i + 1]).expanduser().resolve()
         if a.startswith("--dir="):
             return Path(a.split("=", 1)[1]).expanduser().resolve()
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent
+    if (EXE_DIR / "bin" / "basalt.exe").exists():
+        return EXE_DIR
+    saved_cfg = EXE_DIR / "manager_settings.json"
+    if saved_cfg.exists():
+        try:
+            raw = json.loads(saved_cfg.read_text(encoding="utf-8"))
+            bd = str(raw.get("basalt_dir") or "").strip()
+            if bd and Path(bd).is_dir():
+                return Path(bd).resolve()
+        except Exception:
+            pass
+    return EXE_DIR
 
 
 APP_DIR = _resolve_app_dir()
@@ -48,6 +58,7 @@ VENV_PIP = APP_DIR / ".venv" / "Scripts" / "pip.exe"
 VENV_HF = APP_DIR / ".venv" / "Scripts" / "hf.exe"
 API_KEY_FILE = APP_DIR / "api_key.txt"
 GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/jesdga95/basalt/releases/latest"
+GITHUB_RELEASES_API = "https://api.github.com/repos/jesdga95/basalt/releases?per_page=10"
 MODELS_JSON_URL = "https://raw.githubusercontent.com/jesdga95/basalt/main/docs/models/models.json"
 MODEL_CATALOG_CACHE_FILE = APP_DIR / "model_catalog_cache.json"
 
@@ -56,6 +67,39 @@ DEFAULT_MANAGER_SETTINGS = {
     "engram_dir": str(MODELS_DIR / "engram"),
     "default_max_part_gb": 150.0,
 }
+
+
+def set_app_dir(new_dir: Path, persist: bool = False) -> None:
+    """Switch active Basalt installation directory at runtime and update all derived paths."""
+    global APP_DIR, MODELS_DIR, SETTINGS_FILE, BASALT_EXE
+    global VENV_PYTHON, VENV_PIP, VENV_HF, API_KEY_FILE, MODEL_CATALOG_CACHE_FILE
+    resolved = Path(new_dir).expanduser().resolve()
+    APP_DIR = resolved
+    MODELS_DIR = APP_DIR / "models"
+    SETTINGS_FILE = APP_DIR / "manager_settings.json"
+    BASALT_EXE = APP_DIR / "bin" / "basalt.exe"
+    VENV_PYTHON = APP_DIR / ".venv" / "Scripts" / "python.exe"
+    VENV_PIP = APP_DIR / ".venv" / "Scripts" / "pip.exe"
+    VENV_HF = APP_DIR / ".venv" / "Scripts" / "hf.exe"
+    API_KEY_FILE = APP_DIR / "api_key.txt"
+    MODEL_CATALOG_CACHE_FILE = APP_DIR / "model_catalog_cache.json"
+    DEFAULT_MANAGER_SETTINGS["weights_dir"] = str(MODELS_DIR)
+    DEFAULT_MANAGER_SETTINGS["engram_dir"] = str(MODELS_DIR / "engram")
+    if persist:
+        exe_cfg = EXE_DIR / "manager_settings.json"
+        existing: dict = {}
+        if exe_cfg.exists():
+            try:
+                loaded = json.loads(exe_cfg.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                existing = {}
+        existing["basalt_dir"] = str(resolved)
+        try:
+            exe_cfg.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+        except Exception:
+            pass
 
 
 def load_manager_settings() -> dict:
@@ -866,6 +910,66 @@ PROMPT_CACHE_OPTIONS = [
     ("Fast One-Shot Prefill (Disable checkpoints / 1-pass read)", ("off", 0)),
 ]
 
+RESIDENT_BUDGET_OPTIONS = [
+    ("Auto (All Available RAM)", None),
+    ("16 GiB", 16),
+    ("24 GiB", 24),
+    ("27 GiB (2-GPU WDDM Safe)", 27),
+    ("28 GiB (2-GPU WDDM Max)", 28),
+    ("32 GiB", 32),
+    ("48 GiB", 48),
+    ("64 GiB", 64),
+]
+
+STALL_SECONDS_OPTIONS = [
+    ("Default (60s)", None),
+    ("120s", 120),
+    ("180s (Long Cold Prefill)", 180),
+    ("300s", 300),
+    ("Off (0)", 0),
+]
+
+ROUTE_PRIOR_OPTIONS = [
+    ("Off (Exact)", None),
+    ("0.05 (Mild)", 0.05),
+    ("0.1 (Recommended)", 0.1),
+    ("0.25 (Aggressive)", 0.25),
+    ("0.5 (Max GPU Bias)", 0.5),
+]
+
+ROUTE_TAIL_SKIP_OPTIONS = [
+    ("Off (Exact)", None),
+    ("4 (Fastest)", 4),
+    ("5 (Balanced)", 5),
+    ("6 (Mild)", 6),
+    ("7 (Lightest)", 7),
+]
+
+
+def bind_mousewheel(toplevel: tk.Toplevel, canvas: tk.Canvas) -> None:
+    """Bind smooth Windows mouse-wheel scrolling to a Canvas inside a Toplevel dialog."""
+    canvas.configure(yscrollincrement=20)
+
+    def _on_wheel(event: tk.Event) -> str:
+        if not canvas.winfo_exists():
+            return "break"
+        bbox = canvas.bbox("all")
+        if not bbox or bbox[3] <= canvas.winfo_height():
+            return "break"
+        delta = event.delta
+        if abs(delta) >= 120:
+            steps = int(-3 * (delta / 120))
+        elif delta > 0:
+            steps = -1
+        elif delta < 0:
+            steps = 1
+        else:
+            return "break"
+        canvas.yview_scroll(steps, "units")
+        return "break"
+
+    toplevel.bind("<MouseWheel>", _on_wheel)
+
 
 def format_gpu_banner(hw: dict) -> str:
     """Build a compact banner listing detected GPUs (e.g. 'GPU 0 + GPU 1')."""
@@ -903,6 +1007,7 @@ def refresh_dynamic_gpu_options(hw: dict) -> None:
             (f"{n1} Main + {n0} Peer (Fastest)", f"{g1},{g0}", "peer"),
             (f"{n0} Main + {n1} Peer ({_gb(g0)} Main)", f"{g0},{g1}", "peer"),
             (f"{n0} + {n1} Layer Split (Low PCIe)", f"{g0},{g1}", "split"),
+            (f"{n0} + {n1} Tensor Parallel (TP2)", f"{g0},{g1}", "tensor"),
             (f"{n0} Only ({n1} Free)", str(g0), None),
             (f"{n1} Only ({_gb(g1)})", str(g1), None),
         ])
@@ -1008,12 +1113,20 @@ def auto_create_model_profiles(
     hw: dict | None = None,
     port: int = 8091,
     overwrite: bool = False,
+    model_path: Path | None = None,
 ) -> list[Path]:
     """Create 4 hardware-aware profiles (default, max_speed, max_context, optimized) for a model."""
     hw = hw or probe_hardware_memory()
     meta = find_catalog_entry(filename) or {}
     slug = _slugify_model_name(filename)
-    model_rel = f"models/{filename}"
+    if model_path is not None:
+        try:
+            in_models = os.path.normcase(os.path.abspath(str(model_path.parent))) == os.path.normcase(os.path.abspath(str(MODELS_DIR)))
+        except Exception:
+            in_models = False
+        model_rel = f"models/{model_path.name}" if in_models else model_path.resolve().as_posix()
+    else:
+        model_rel = f"models/{filename}"
     alias = str(meta.get("alias") or slug.replace("_", "-"))
 
     gpus = hw.get("gpus") or {}
@@ -1243,6 +1356,8 @@ def _build_remote_catalog_entry(remote: dict, repo: str, filename: str, size_gib
 
     if max_gpus >= 2:
         modes = ["peer", "single"] if is_moe else ["split", "single"]
+        if is_moe and "mistral" in rid.lower():
+            modes.append("tensor")
         default_gpu = ("0,1", "peer") if is_moe else ("0,1", "split")
     else:
         modes = ["single"]
@@ -1877,19 +1992,24 @@ class ModelDownloaderDialog(tk.Toplevel):
         super().__init__(app.root)
         self.app = app
         self.title("Basalt Models — Download Manager")
-        self.geometry("820x560")
-        self.minsize(740, 480)
+        self.geometry("880x600")
+        self.minsize(780, 480)
         self.configure(bg=BG)
         self.transient(app.root)
         self.grab_set()
 
+        self.search_var = tk.StringVar(value="")
+        self.filter_var = tk.StringVar(value="All")
+        self.count_var = tk.StringVar(value="")
+
         self._build_ui()
         self._populate()
+        self.search_var.trace_add("write", lambda *_: self._populate())
 
         self.update_idletasks()
-        px = app.root.winfo_rootx() + (app.root.winfo_width() - 820) // 2
-        py = app.root.winfo_rooty() + (app.root.winfo_height() - 560) // 2
-        self.geometry(f"820x560+{max(20, px)}+{max(20, py)}")
+        px = app.root.winfo_rootx() + (app.root.winfo_width() - 880) // 2
+        py = app.root.winfo_rooty() + (app.root.winfo_height() - 600) // 2
+        self.geometry(f"880x600+{max(20, px)}+{max(20, py)}")
 
     def _build_ui(self) -> None:
         outer = tk.Frame(self, bg=BG, padx=16, pady=14)
@@ -1898,16 +2018,34 @@ class ModelDownloaderDialog(tk.Toplevel):
         hdr = tk.Frame(outer, bg=BG)
         hdr.pack(fill=tk.X, pady=(0, 8))
         tk.Label(hdr, text="Download Basalt Model Packs", bg=BG, fg=FG, font=("Segoe UI Semibold", 13)).pack(side=tk.LEFT)
-        free_gib = shutil.disk_usage(APP_DIR).free / (1024 ** 3)
+        self.disk_lbl_var = tk.StringVar(value="")
+        self._refresh_disk_header()
         tk.Label(
             hdr,
-            text=f"{MODELS_DIR}  ·  {free_gib:.1f} GiB free on {APP_DIR.drive}",
+            textvariable=self.disk_lbl_var,
             bg=CARD,
             fg=ACCENT,
             font=("Consolas", 9),
             padx=8,
             pady=3,
         ).pack(side=tk.RIGHT)
+
+        # Search & filter bar
+        flt = tk.Frame(outer, bg=BG)
+        flt.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(flt, text="Search:", bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Entry(flt, textvariable=self.search_var, width=28).pack(side=tk.LEFT, padx=(0, 12))
+        tk.Label(flt, text="Filter:", bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=(0, 6))
+        filter_cb = ttk.Combobox(
+            flt,
+            textvariable=self.filter_var,
+            values=["All", "Installed", "Not Installed", "Fits VRAM"],
+            state="readonly",
+            width=15,
+        )
+        filter_cb.pack(side=tk.LEFT)
+        filter_cb.bind("<<ComboboxSelected>>", lambda _e: self._populate())
+        tk.Label(flt, textvariable=self.count_var, bg=BG, fg=MUTED, font=("Segoe UI", 8)).pack(side=tk.RIGHT)
 
         ftr = tk.Frame(outer, bg=BG)
         ftr.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
@@ -1932,39 +2070,50 @@ class ModelDownloaderDialog(tk.Toplevel):
         self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas_win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self.canvas_win, width=e.width))
-        self.canvas.configure(yscrollcommand=sb.set, yscrollincrement=20)
+        self.canvas.configure(yscrollcommand=sb.set)
         self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
-        self.bind("<MouseWheel>", self._on_mousewheel)
+        bind_mousewheel(self, self.canvas)
 
-    def _on_mousewheel(self, event: tk.Event) -> str:
-        if not self.canvas.winfo_exists():
-            return "break"
-        bbox = self.canvas.bbox("all")
-        if not bbox or bbox[3] <= self.canvas.winfo_height():
-            return "break"
-        delta = event.delta
-        if abs(delta) >= 120:
-            steps = int(-3 * (delta / 120))
-        elif delta > 0:
-            steps = -1
-        elif delta < 0:
-            steps = 1
-        else:
-            return "break"
-        self.canvas.yview_scroll(steps, "units")
-        return "break"
+    def _refresh_disk_header(self) -> None:
+        try:
+            target = APP_DIR if APP_DIR.exists() else EXE_DIR
+            free_gib = shutil.disk_usage(target).free / (1024 ** 3)
+            self.disk_lbl_var.set(f"{MODELS_DIR}  ·  {free_gib:.1f} GiB free on {target.drive or target}")
+        except Exception:
+            self.disk_lbl_var.set(str(MODELS_DIR))
 
     def _populate(self) -> None:
         for child in self.inner.winfo_children():
             child.destroy()
 
         downloadable = [m for m in MODEL_CATALOG if m.get("repo")]
+        query = self.search_var.get().strip().lower()
+        mode = self.filter_var.get()
+        total_vram_gib = sum(float(g.get("total_gib", 0)) for g in (self.app.hw_mem.get("gpus") or {}).values())
         models_dir_norm = os.path.normcase(os.path.abspath(str(MODELS_DIR)))
-        for idx, meta in enumerate(downloadable):
+
+        installed_total = 0
+        shown = 0
+        for meta in downloadable:
             installed_path = find_installed_model_path(meta["filename"])
             installed = installed_path is not None
-            row_bg = CARD if idx % 2 == 0 else CARD_ALT
+            if installed:
+                installed_total += 1
+            if query:
+                hay = f"{meta.get('filename', '')} {meta.get('repo', '')} {meta.get('label', '')} {meta.get('hw_note', '')}".lower()
+                if query not in hay:
+                    continue
+            if mode == "Installed" and not installed:
+                continue
+            if mode == "Not Installed" and installed:
+                continue
+            if mode == "Fits VRAM" and total_vram_gib > 0:
+                if float(meta.get("size_gib", 0)) > total_vram_gib + 1.5:
+                    continue
+
+            row_bg = CARD if shown % 2 == 0 else CARD_ALT
+            shown += 1
             row = tk.Frame(self.inner, bg=row_bg, padx=12, pady=8)
             row.pack(fill=tk.X)
 
@@ -1994,7 +2143,7 @@ class ModelDownloaderDialog(tk.Toplevel):
                 fg=MUTED,
                 font=("Segoe UI", 8),
                 anchor="w",
-                wraplength=580,
+                wraplength=500,
                 justify=tk.LEFT,
             ).pack(fill=tk.X)
 
@@ -2007,7 +2156,27 @@ class ModelDownloaderDialog(tk.Toplevel):
                     badge = f"Installed ({installed_path.drive or installed_path.parent.name})"
                 else:
                     badge = "Installed"
-                tk.Label(row, text=badge, bg=row_bg, fg=GREEN, font=("Segoe UI Semibold", 9), padx=10).pack(side=tk.RIGHT)
+                actions = tk.Frame(row, bg=row_bg)
+                actions.pack(side=tk.RIGHT, padx=(8, 0))
+                tk.Label(actions, text=badge, bg=row_bg, fg=GREEN, font=("Segoe UI Semibold", 8), anchor="e").pack(fill=tk.X, pady=(0, 3))
+                btn_row = tk.Frame(actions, bg=row_bg)
+                btn_row.pack(anchor="e")
+                make_btn(
+                    btn_row,
+                    "⚙ 4 Profiles",
+                    lambda m=meta, p=installed_path: self._generate_profiles_for(m, p),
+                    bg_color="#0f766e",
+                    padx=8,
+                    pady=3,
+                ).pack(side=tk.LEFT, padx=(0, 4))
+                make_btn(
+                    btn_row,
+                    "🗑 Delete",
+                    lambda m=meta, p=installed_path: self._delete_installed_model(m, p),
+                    bg_color="#7f1d1d",
+                    padx=8,
+                    pady=3,
+                ).pack(side=tk.LEFT)
             else:
                 make_btn(
                     row,
@@ -2017,6 +2186,85 @@ class ModelDownloaderDialog(tk.Toplevel):
                     padx=10,
                     pady=4,
                 ).pack(side=tk.RIGHT, padx=(8, 0))
+
+        self.count_var.set(f"{installed_total} installed · {shown}/{len(downloadable)} shown")
+        if shown == 0:
+            tk.Label(
+                self.inner,
+                text="No models match the current search/filter.",
+                bg=CARD,
+                fg=MUTED,
+                font=("Segoe UI", 9),
+                pady=24,
+            ).pack(fill=tk.X)
+
+    def _generate_profiles_for(self, meta: dict, installed_path: Path) -> None:
+        catalog_name = str(meta.get("filename") or installed_path.name)
+        created = auto_create_model_profiles(
+            catalog_name,
+            hw=self.app.hw_mem,
+            port=self.app._safe_port(),
+            model_path=installed_path,
+        )
+        if created:
+            self.app._on_profile_saved(created[0])
+            names = "\n• ".join(p.name for p in created)
+            messagebox.showinfo(
+                "Profiles Created",
+                f"Created {len(created)} profile(s) for {installed_path.name}:\n\n• {names}",
+                parent=self,
+            )
+        else:
+            messagebox.showinfo(
+                "Profiles Exist",
+                f"All 4 default profiles for {installed_path.name} already exist.",
+                parent=self,
+            )
+
+    def _delete_installed_model(self, meta: dict, installed_path: Path) -> None:
+        if self.app.proc is not None and self.app.proc.poll() is None:
+            messagebox.showwarning(
+                "Server Running",
+                "Stop the running Basalt server before deleting model files.",
+                parent=self,
+            )
+            return
+        targets: list[Path] = [installed_path]
+        stem = installed_path.stem
+        if stem.lower().endswith("-01"):
+            prefix = stem[:-3]
+            for i in range(2, 20):
+                sib = installed_path.with_name(f"{prefix}-{i:02d}{installed_path.suffix}")
+                if sib.exists() or sib.is_symlink():
+                    targets.append(sib)
+        total_bytes = 0
+        for t in targets:
+            try:
+                if not t.is_symlink():
+                    total_bytes += t.stat().st_size
+            except OSError:
+                pass
+        total_gib = total_bytes / (1024 ** 3)
+        listing = "\n• ".join(str(t) for t in targets)
+        if not messagebox.askyesno(
+            "Delete Model Pack?",
+            f"Permanently delete {len(targets)} file(s) (~{total_gib:.2f} GiB)?\n\n• {listing}\n\nThis cannot be undone.",
+            parent=self,
+        ):
+            return
+        errors: list[str] = []
+        for t in targets:
+            try:
+                t.unlink(missing_ok=True)
+            except OSError as exc:
+                errors.append(f"{t.name}: {exc}")
+        if errors:
+            messagebox.showerror("Delete Error", "\n".join(errors), parent=self)
+        else:
+            self.app._append_log(f"[models] Deleted {len(targets)} file(s) (~{total_gib:.2f} GiB): {installed_path.name}\n")
+        self._refresh_disk_header()
+        self.app._refresh_profile_summary()
+        self._populate()
 
     def _trigger_download(self, meta: dict) -> None:
         free_gib = shutil.disk_usage(APP_DIR).free / (1024 ** 3)
@@ -2064,45 +2312,54 @@ class BasaltUpdaterDialog(tk.Toplevel):
     def __init__(self, app: BasaltManagerApp) -> None:
         super().__init__(app.root)
         self.app = app
+        self.releases: list[dict] = []
         self.release_info: dict | None = None
         self.asset_url: str | None = None
         self.asset_name: str | None = None
+        self.selected_release_var = tk.StringVar(value="")
         self.busy = False
 
-        self.title("Update Basalt Engine")
-        self.geometry("680x500")
-        self.minsize(600, 440)
+        self.title("Basalt Engine — Update & Version Switcher")
+        self.geometry("700x540")
+        self.minsize(620, 460)
         self.configure(bg=BG)
         self.transient(app.root)
         self.grab_set()
 
         self._build_ui()
         self.update_idletasks()
-        px = app.root.winfo_rootx() + (app.root.winfo_width() - 680) // 2
-        py = app.root.winfo_rooty() + (app.root.winfo_height() - 500) // 2
-        self.geometry(f"680x500+{max(20, px)}+{max(20, py)}")
+        px = app.root.winfo_rootx() + (app.root.winfo_width() - 700) // 2
+        py = app.root.winfo_rooty() + (app.root.winfo_height() - 540) // 2
+        self.geometry(f"700x540+{max(20, px)}+{max(20, py)}")
 
-        threading.Thread(target=self._check_latest_release, daemon=True).start()
+        threading.Thread(target=self._check_releases, daemon=True).start()
 
     def _build_ui(self) -> None:
         outer = tk.Frame(self, bg=BG, padx=16, pady=14)
         outer.pack(fill=tk.BOTH, expand=True)
 
-        tk.Label(outer, text="Basalt Updater (jesdga95/basalt)", bg=BG, fg=FG, font=("Segoe UI Semibold", 13)).pack(anchor="w")
+        tk.Label(outer, text="Basalt Engine Switcher (jesdga95/basalt)", bg=BG, fg=FG, font=("Segoe UI Semibold", 13)).pack(anchor="w")
         tk.Label(
             outer,
-            text="Safely updates bin/*.exe, serve/, tools/, data/, docs/ & requirements.txt while preserving your CUDA/FFmpeg DLLs, models, configs, and .venv.",
+            text="Upgrade, reinstall, or roll back across recent Windows x64 releases while preserving CUDA/FFmpeg DLLs, models, configs, and .venv.",
             bg=BG,
             fg=MUTED,
             font=("Segoe UI", 9),
-            wraplength=640,
+            wraplength=660,
             justify=tk.LEFT,
         ).pack(anchor="w", pady=(3, 10))
 
         ver_card = tk.Frame(outer, bg=CARD, padx=12, pady=10, highlightbackground=BORDER, highlightthickness=1)
         ver_card.pack(fill=tk.X, pady=(0, 10))
-        self.ver_status_var = tk.StringVar(value=f"Installed: {self.app.basalt_version}   ·   Latest: Checking GitHub...")
+        self.ver_status_var = tk.StringVar(value=f"Installed: {self.app.basalt_version}   ·   Fetching releases from GitHub...")
         tk.Label(ver_card, textvariable=self.ver_status_var, bg=CARD, fg=ACCENT, font=("Segoe UI Semibold", 10)).pack(anchor="w")
+
+        sel_row = tk.Frame(ver_card, bg=CARD)
+        sel_row.pack(fill=tk.X, pady=(8, 2))
+        tk.Label(sel_row, text="Target Version:", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=(0, 8))
+        self.release_cb = ttk.Combobox(sel_row, textvariable=self.selected_release_var, values=[], state="disabled")
+        self.release_cb.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.release_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_release_selected())
 
         self.progress_var = tk.StringVar(value="")
         tk.Label(ver_card, textvariable=self.progress_var, bg=CARD, fg=MUTED, font=("Consolas", 9)).pack(anchor="w", pady=(4, 0))
@@ -2110,7 +2367,7 @@ class BasaltUpdaterDialog(tk.Toplevel):
         # Footer packed first at bottom
         ftr = tk.Frame(outer, bg=BG)
         ftr.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
-        self.install_btn = make_btn(ftr, "⬇ Download & Install Update", self._start_update, bg_color="#15803d")
+        self.install_btn = make_btn(ftr, "⬇ Download & Install", self._start_update, bg_color="#15803d")
         self.install_btn.configure(state=tk.DISABLED)
         self.install_btn.pack(side=tk.RIGHT, padx=(6, 0))
         make_btn(ftr, "Close", self._on_close, bg_color=BORDER).pack(side=tk.RIGHT)
@@ -2133,50 +2390,101 @@ class BasaltUpdaterDialog(tk.Toplevel):
         self.notes_box.insert(tk.END, text)
         self.notes_box.configure(state=tk.DISABLED)
 
-    def _check_latest_release(self) -> None:
+    def _check_releases(self) -> None:
         try:
-            req = urllib.request.Request(GITHUB_LATEST_RELEASE_API, headers={"User-Agent": "BasaltManager"})
+            req = urllib.request.Request(GITHUB_RELEASES_API, headers={"User-Agent": "BasaltManager"})
             with urllib.request.urlopen(req, timeout=12) as resp:
-                rel = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            tag = rel.get("tag_name", "unknown")
-            pub = (rel.get("published_at") or "")[:10]
-            body = rel.get("body") or "No release notes."
-            asset_url = None
-            asset_name = None
-            for a in rel.get("assets", []):
-                if re.search(r"windows-x64\.zip$", a.get("name", ""), re.I):
-                    asset_url = a.get("browser_download_url")
-                    asset_name = a.get("name")
-                    break
-            self.release_info = rel
-            self.asset_url = asset_url
-            self.asset_name = asset_name
-            self.after(0, lambda: self._on_release_checked(tag, pub, body))
+                raw_list = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            parsed: list[dict] = []
+            cur_ver = _parse_semver(self.app.basalt_version)
+            for idx, rel in enumerate(raw_list if isinstance(raw_list, list) else []):
+                if not isinstance(rel, dict) or rel.get("draft"):
+                    continue
+                tag = str(rel.get("tag_name") or "unknown")
+                pub = str(rel.get("published_at") or "")[:10]
+                body = str(rel.get("body") or "No release notes.")
+                asset_url = None
+                asset_name = None
+                for a in (rel.get("assets") or []):
+                    if re.search(r"windows-x64\.zip$", str(a.get("name", "")), re.I):
+                        asset_url = a.get("browser_download_url")
+                        asset_name = a.get("name")
+                        break
+                t_ver = _parse_semver(tag)
+                tags: list[str] = []
+                if idx == 0:
+                    tags.append("Latest")
+                if cur_ver is not None and t_ver is not None and cur_ver == t_ver:
+                    tags.append("Installed")
+                suffix = f" — {', '.join(tags)}" if tags else ""
+                label = f"{tag} ({pub}){suffix}"
+                parsed.append({
+                    "label": label,
+                    "tag": tag,
+                    "pub": pub,
+                    "body": body,
+                    "asset_url": asset_url,
+                    "asset_name": asset_name,
+                    "raw": rel,
+                })
+            if not parsed:
+                raise RuntimeError("No releases returned by GitHub.")
+            self.after(0, lambda p=parsed: self._on_releases_loaded(p))
         except Exception as exc:
             self.after(0, lambda e=exc: self._on_check_error(str(e)))
 
-    def _on_release_checked(self, tag: str, pub: str, body: str) -> None:
+    def _on_releases_loaded(self, parsed: list[dict]) -> None:
+        if not self.winfo_exists():
+            return
+        self.releases = parsed
+        labels = [r["label"] for r in parsed]
+        self.release_cb.configure(values=labels, state="readonly")
+        self.selected_release_var.set(labels[0])
+        self._on_release_selected()
+
+    def _on_release_selected(self) -> None:
+        sel = self.selected_release_var.get()
+        item = next((r for r in self.releases if r["label"] == sel), None)
+        if not item:
+            return
+        self.release_info = item["raw"]
+        self.asset_url = item["asset_url"]
+        self.asset_name = item["asset_name"]
+        tag = item["tag"]
+        pub = item["pub"]
         cur = self.app.basalt_version
         cur_ver = _parse_semver(cur)
         tag_ver = _parse_semver(tag)
-        if cur_ver is not None and tag_ver is not None:
-            up_to_date = cur_ver >= tag_ver
-        else:
-            up_to_date = cur.split()[0].lstrip("v") == tag.split()[0].lstrip("v")
-        status = f"Installed: {cur}   ·   Latest: {tag} ({pub})"
-        if up_to_date:
+
+        status = f"Installed: {cur}   ·   Selected: {tag} ({pub})"
+        if cur == "missing" or not BASALT_EXE.exists():
+            status += "   ⬇ Not installed"
+            self.install_btn.configure(text=f"⬇ Install {tag}", bg="#15803d")
+        elif cur_ver is not None and tag_ver is not None:
+            if tag_ver > cur_ver:
+                status += "   ⬆ Update available!"
+                self.install_btn.configure(text=f"⬇ Update to {tag}", bg="#15803d")
+            elif tag_ver == cur_ver:
+                status += "   ✓ Up to date"
+                self.install_btn.configure(text=f"↻ Reinstall {tag}", bg="#0369a1")
+            else:
+                status += "   ⏪ Rollback selected"
+                self.install_btn.configure(text=f"⏪ Rollback to {tag}", bg="#b45309")
+        elif cur.split()[0].lstrip("v") == tag.split()[0].lstrip("v"):
             status += "   ✓ Up to date"
-            self.install_btn.configure(text="↻ Reinstall " + tag, bg="#0369a1")
+            self.install_btn.configure(text=f"↻ Reinstall {tag}", bg="#0369a1")
         else:
             status += "   ⬆ Update available!"
             self.install_btn.configure(text=f"⬇ Update to {tag}", bg="#15803d")
+
         self.ver_status_var.set(status)
         if self.asset_url:
             self.install_btn.configure(state=tk.NORMAL)
             self.progress_var.set(f"Package: {self.asset_name}")
         else:
+            self.install_btn.configure(state=tk.DISABLED)
             self.progress_var.set("No windows-x64.zip asset found in this release.")
-        self._set_notes(body)
+        self._set_notes(item["body"])
 
     def _on_check_error(self, err: str) -> None:
         self.ver_status_var.set(f"Installed: {self.app.basalt_version}   ·   Check failed")
@@ -2255,6 +2563,20 @@ class BasaltUpdaterDialog(tk.Toplevel):
                 if s.exists():
                     shutil.copy2(s, APP_DIR / fname)
 
+            # Bootstrap .venv on fresh install if missing and system Python is available
+            fresh_venv = False
+            if not VENV_PIP.exists():
+                sys_py = shutil.which("python") or shutil.which("py")
+                if sys_py:
+                    self._set_progress(f"Creating Python virtual environment (.venv) with {Path(sys_py).name}...")
+                    venv_res = subprocess.run(
+                        [sys_py, "-m", "venv", str(APP_DIR / ".venv")],
+                        capture_output=True,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                        timeout=120,
+                    )
+                    fresh_venv = venv_res.returncode == 0
+
             # Sync Python dependencies from uv.lock (preferred over stale requirements.txt)
             if VENV_PIP.exists():
                 uv_lock = APP_DIR / "uv.lock"
@@ -2295,6 +2617,14 @@ class BasaltUpdaterDialog(tk.Toplevel):
                         creationflags=subprocess.CREATE_NO_WINDOW,
                         timeout=180,
                     )
+                if fresh_venv:
+                    self._set_progress("Installing huggingface_hub for model downloads...")
+                    subprocess.run(
+                        [str(VENV_PIP), "install", "-q", "huggingface_hub"],
+                        capture_output=True,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                        timeout=180,
+                    )
 
             new_ver = get_local_basalt_version()
             self.after(0, lambda v=new_ver: self._on_update_done(v))
@@ -2306,11 +2636,14 @@ class BasaltUpdaterDialog(tk.Toplevel):
     def _on_update_done(self, new_ver: str) -> None:
         self.busy = False
         self.app.refresh_basalt_version()
+        self.app._refresh_setup_banner()
         self.ver_status_var.set(f"Installed: {new_ver}   ✓ Update complete!")
-        self.progress_var.set("Updated successfully. CUDA 13 & FFmpeg DLLs, models, and configs preserved.")
-        self.app._append_log(f"\n>>> Basalt updated to {new_ver}.\n")
+        self.progress_var.set("Installed successfully. CUDA & FFmpeg DLLs, models, and configs preserved.")
+        self.app._append_log(f"\n>>> Basalt engine is now {new_ver}.\n")
         self.install_btn.configure(state=tk.NORMAL)
-        messagebox.showinfo("Update Complete", f"Basalt updated to {new_ver}.\nClick ▶ Start to launch the new version.", parent=self)
+        if self.releases:
+            self._on_release_selected()
+        messagebox.showinfo("Install Complete", f"Basalt engine is now {new_ver}.\nClick ▶ Start (or 🩺 Doctor) to verify.", parent=self)
 
     def _on_update_error(self, err: str) -> None:
         self.busy = False
@@ -3210,6 +3543,17 @@ class ProfileEditorDialog(tk.Toplevel):
         self.workers_label = tk.StringVar(value=WORKER_OPTIONS[0][0])
         self.adapt_label = tk.StringVar(value=ADAPT_OPTIONS[1][0])
 
+        # Advanced engine & routing controls (per-dialog lists preserve custom values not in presets)
+        self._rb_options = list(RESIDENT_BUDGET_OPTIONS)
+        self._ss_options = list(STALL_SECONDS_OPTIONS)
+        self._rp_options = list(ROUTE_PRIOR_OPTIONS)
+        self._rt_options = list(ROUTE_TAIL_SKIP_OPTIONS)
+        self.resident_budget_label = tk.StringVar(value=self._rb_options[0][0])
+        self.stall_seconds_label = tk.StringVar(value=self._ss_options[0][0])
+        self.route_prior_label = tk.StringVar(value=self._rp_options[0][0])
+        self.route_tail_skip_label = tk.StringVar(value=self._rt_options[0][0])
+        self.grammar_var = tk.BooleanVar(value=False)
+
         self.new_name_var = tk.StringVar(value="custom")
         self.estimate_var = tk.StringVar(value="")
         self.mem_fit_var = tk.StringVar(value="")
@@ -3318,9 +3662,20 @@ class ProfileEditorDialog(tk.Toplevel):
         )
         self.hint_lbl.pack(side=tk.BOTTOM, fill=tk.X, pady=(5, 3))
 
-        # 2-column grid of cards
-        cols = tk.Frame(outer, bg=BG)
-        cols.pack(fill=tk.BOTH, expand=True)
+        # Scrollable container for the cards (prevents clipping on shorter screens)
+        scroll_wrap = tk.Frame(outer, bg=BG)
+        scroll_wrap.pack(fill=tk.BOTH, expand=True)
+        self.editor_canvas = tk.Canvas(scroll_wrap, bg=BG, highlightthickness=0)
+        editor_sb = ttk.Scrollbar(scroll_wrap, orient="vertical", command=self.editor_canvas.yview)
+        cols = tk.Frame(self.editor_canvas, bg=BG)
+        cols.bind("<Configure>", lambda _e: self.editor_canvas.configure(scrollregion=self.editor_canvas.bbox("all")))
+        self.editor_canvas_win = self.editor_canvas.create_window((0, 0), window=cols, anchor="nw")
+        self.editor_canvas.bind("<Configure>", lambda e: self.editor_canvas.itemconfigure(self.editor_canvas_win, width=e.width))
+        self.editor_canvas.configure(yscrollcommand=editor_sb.set)
+        self.editor_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        editor_sb.pack(side=tk.RIGHT, fill=tk.Y)
+        bind_mousewheel(self, self.editor_canvas)
+
         cols.columnconfigure(0, weight=1, uniform="col")
         cols.columnconfigure(1, weight=1, uniform="col")
 
@@ -3541,6 +3896,70 @@ class ProfileEditorDialog(tk.Toplevel):
         )
         self.res_exp_chk.pack(anchor="w", pady=2)
 
+        # --- FULL-WIDTH CARD: Advanced Engine & Routing ---
+        c_adv = tk.Frame(cols, bg=CARD, padx=14, pady=10, highlightbackground=BORDER, highlightthickness=1)
+        c_adv.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 4))
+        ttk.Label(c_adv, text="ADVANCED ENGINE & ROUTING", style="Section.TLabel").pack(anchor="w")
+
+        adv_grid = tk.Frame(c_adv, bg=CARD)
+        adv_grid.pack(fill=tk.X, pady=(6, 4))
+        adv_grid.columnconfigure(0, weight=1, uniform="adv")
+        adv_grid.columnconfigure(1, weight=1, uniform="adv")
+
+        f_rb = tk.Frame(adv_grid, bg=CARD)
+        f_rb.grid(row=0, column=0, sticky="ew", padx=(0, 6), pady=(0, 6))
+        ttk.Label(f_rb, text="RAM Expert Cap (resident-budget-gib):", style="Muted.TLabel").pack(anchor="w", pady=(0, 3))
+        self.rb_cb = ttk.Combobox(
+            f_rb,
+            textvariable=self.resident_budget_label,
+            values=[x[0] for x in self._rb_options],
+            state="readonly",
+        )
+        self.rb_cb.pack(fill=tk.X)
+        self.rb_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_live_estimates())
+
+        f_st = tk.Frame(adv_grid, bg=CARD)
+        f_st.grid(row=0, column=1, sticky="ew", padx=(6, 0), pady=(0, 6))
+        ttk.Label(f_st, text="Stall Watchdog (stall-seconds):", style="Muted.TLabel").pack(anchor="w", pady=(0, 3))
+        self.ss_cb = ttk.Combobox(
+            f_st,
+            textvariable=self.stall_seconds_label,
+            values=[x[0] for x in self._ss_options],
+            state="readonly",
+        )
+        self.ss_cb.pack(fill=tk.X)
+
+        f_rp = tk.Frame(adv_grid, bg=CARD)
+        f_rp.grid(row=1, column=0, sticky="ew", padx=(0, 6))
+        ttk.Label(f_rp, text="Route Prior (route-prior — lossy GPU bias):", style="Muted.TLabel").pack(anchor="w", pady=(0, 3))
+        self.rp_cb = ttk.Combobox(
+            f_rp,
+            textvariable=self.route_prior_label,
+            values=[x[0] for x in self._rp_options],
+            state="readonly",
+        )
+        self.rp_cb.pack(fill=tk.X)
+        self.rp_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_live_estimates())
+
+        f_rt = tk.Frame(adv_grid, bg=CARD)
+        f_rt.grid(row=1, column=1, sticky="ew", padx=(6, 0))
+        ttk.Label(f_rt, text="Route Tail Skip (route-tail-skip — lossy speedup):", style="Muted.TLabel").pack(anchor="w", pady=(0, 3))
+        self.rt_cb = ttk.Combobox(
+            f_rt,
+            textvariable=self.route_tail_skip_label,
+            values=[x[0] for x in self._rt_options],
+            state="readonly",
+        )
+        self.rt_cb.pack(fill=tk.X)
+        self.rt_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_live_estimates())
+
+        ttk.Checkbutton(
+            c_adv,
+            text="Strict tool-call JSON grammar (--grammar on)",
+            variable=self.grammar_var,
+            style="Dark.TCheckbutton",
+        ).pack(anchor="w", pady=(4, 0))
+
     def _lookup(self, options: list[tuple[str, object]], label: str):
         for lbl, val in options:
             if lbl == label:
@@ -3598,7 +4017,10 @@ class ProfileEditorDialog(tk.Toplevel):
             self.kv_label.set(kv_vals[0])
 
         # Filter GPU layouts for this model
-        allowed_modes = meta["modes"] if meta else ["peer", "split", "single"]
+        allowed_modes = list(meta["modes"]) if meta else ["peer", "split", "tensor", "single"]
+        alias_hint = f"{meta.get('alias', '')} {meta.get('filename', '')}".lower() if meta else ""
+        if "mistral" in alias_hint and "tensor" not in allowed_modes:
+            allowed_modes.append("tensor")
         gpu_vals = [
             x[0]
             for x in GPU_LAYOUTS
@@ -3819,6 +4241,43 @@ class ProfileEditorDialog(tk.Toplevel):
         else:
             self.adapt_label.set(ADAPT_OPTIONS[1][0])
 
+        # Advanced engine & routing fields (preserve custom values not in presets)
+        def _set_adv_choice(options: list[tuple[str, object]], cb: ttk.Combobox, var: tk.StringVar, val, suffix: str = "", tol: float = 0.001) -> None:
+            if val is None:
+                var.set(options[0][0])
+                return
+            num = float(val)
+            match = next((lbl for lbl, v in options if v is not None and abs(float(v) - num) < tol), None)
+            if match is not None:
+                var.set(match)
+                return
+            custom_lbl = f"Custom ({val}{suffix})"
+            options.append((custom_lbl, val))
+            cb.configure(values=[x[0] for x in options])
+            var.set(custom_lbl)
+
+        rb = e.get("resident-budget-gib")
+        _set_adv_choice(self._rb_options, self.rb_cb, self.resident_budget_label, rb, " GiB", tol=0.01)
+
+        ss = e.get("stall-seconds")
+        _set_adv_choice(self._ss_options, self.ss_cb, self.stall_seconds_label, int(ss) if ss is not None else None, "s", tol=0.5)
+
+        rp = e.get("route-prior")
+        if rp is not None and rp is not False:
+            rp_val = 0.1 if rp is True else float(rp)
+            _set_adv_choice(self._rp_options, self.rp_cb, self.route_prior_label, rp_val, "", tol=0.001)
+        else:
+            self.route_prior_label.set(self._rp_options[0][0])
+
+        rt = e.get("route-tail-skip")
+        if rt is not None and rt is not False:
+            rt_val = 5 if rt is True else int(rt)
+            _set_adv_choice(self._rt_options, self.rt_cb, self.route_tail_skip_label, rt_val, "", tol=0.5)
+        else:
+            self.route_tail_skip_label.set(self._rt_options[0][0])
+
+        self.grammar_var.set(str(e.get("grammar", "")).lower() == "on")
+
         self._on_gpu_layout_change()
 
     def _select_context(self, val: int) -> None:
@@ -3931,7 +4390,7 @@ class ProfileEditorDialog(tk.Toplevel):
         # Clean model-specific keys before rebuilding cleanly
         for k in ("gpu-mode", "kv-resident", "max-running", "drafter", "spec", "ple-io", "prompt-cache", "prompt-cache-root"):
             m.pop(k, None)
-        for k in ("max-context", "kv", "kv-resident", "spec", "drafter", "ple-io", "peer-reserve-mib", "resident-experts", "prefill-cpu-share", "adapt-every", "adapt-swaps", "prompt-cache", "prompt-cache-root", "conversation-cache-mib", "conversation-cache-slots", "checkpoint-pool-mib", "pool-workers"):
+        for k in ("max-context", "kv", "kv-resident", "spec", "drafter", "ple-io", "peer-reserve-mib", "resident-experts", "prefill-cpu-share", "adapt-every", "adapt-swaps", "prompt-cache", "prompt-cache-root", "conversation-cache-mib", "conversation-cache-slots", "checkpoint-pool-mib", "pool-workers", "resident-budget-gib", "stall-seconds", "route-prior", "route-tail-skip", "grammar"):
             e.pop(k, None)
 
         # GPU layout
@@ -4007,6 +4466,21 @@ class ProfileEditorDialog(tk.Toplevel):
         e["vram-reserve-mib"] = int(self._lookup(VRAM_RESERVE_OPTIONS, self.vram_reserve_label.get()))
         if mode == "peer":
             e["peer-reserve-mib"] = int(self._lookup(PEER_RESERVE_OPTIONS, self.peer_reserve_label.get()))
+
+        rb_val = self._lookup(self._rb_options, self.resident_budget_label.get())
+        if rb_val is not None:
+            e["resident-budget-gib"] = rb_val
+        ss_val = self._lookup(self._ss_options, self.stall_seconds_label.get())
+        if ss_val is not None:
+            e["stall-seconds"] = int(ss_val)
+        rp_val = self._lookup(self._rp_options, self.route_prior_label.get())
+        if rp_val is not None:
+            e["route-prior"] = float(rp_val)
+        rt_val = self._lookup(self._rt_options, self.route_tail_skip_label.get())
+        if rt_val is not None:
+            e["route-tail-skip"] = int(rt_val)
+        if self.grammar_var.get():
+            e["grammar"] = "on"
 
         return data
 
@@ -4254,9 +4728,25 @@ class BasaltManagerApp:
         self._make_btn(hdr, "✂ Split & Storage", self._open_split_storage, bg_color="#0f766e").pack(side=tk.RIGHT, padx=(0, 8))
         self._make_btn(hdr, "⬇ Models", self._open_model_downloader, bg_color="#0369a1").pack(side=tk.RIGHT, padx=(0, 8))
 
+        # First-run setup banner (shown only when bin\basalt.exe is missing)
+        self.setup_banner = tk.Frame(main, bg="#1e1b2e", padx=14, pady=9, highlightbackground=AMBER, highlightthickness=1)
+        self.setup_msg_var = tk.StringVar(value="")
+        tk.Label(
+            self.setup_banner,
+            textvariable=self.setup_msg_var,
+            bg="#1e1b2e",
+            fg=AMBER,
+            font=("Segoe UI Semibold", 9),
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._make_btn(self.setup_banner, "⬇ Install Basalt Here", self._open_updater, bg_color="#15803d").pack(side=tk.RIGHT, padx=(6, 0))
+        self._make_btn(self.setup_banner, "📁 Select Basalt Folder...", self._select_basalt_folder, bg_color="#0369a1").pack(side=tk.RIGHT)
+
         # Top row: Profile + Network cards side by side
-        top = tk.Frame(main, bg=BG)
+        self.top_row = tk.Frame(main, bg=BG)
+        top = self.top_row
         top.pack(fill=tk.X, pady=(0, 10))
+        self._refresh_setup_banner()
         top.columnconfigure(0, weight=1, uniform="top")
         top.columnconfigure(1, weight=1, uniform="top")
 
@@ -4400,7 +4890,8 @@ class BasaltManagerApp:
         l_hdr.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(l_hdr, text="SERVER LOG", style="Section.TLabel").pack(side=tk.LEFT)
         self._make_btn(l_hdr, "Clear", self._clear_log, bg_color=BORDER).pack(side=tk.RIGHT, padx=(6, 0))
-        self._make_btn(l_hdr, "Open engine.log", self._open_engine_log, bg_color=BORDER).pack(side=tk.RIGHT)
+        self._make_btn(l_hdr, "Open engine.log", self._open_engine_log, bg_color=BORDER).pack(side=tk.RIGHT, padx=(6, 0))
+        self._make_btn(l_hdr, "🩺 Doctor", self._run_basalt_doctor, bg_color="#0f766e").pack(side=tk.RIGHT)
 
         self.log_box = scrolledtext.ScrolledText(
             l_card,
@@ -4420,6 +4911,64 @@ class BasaltManagerApp:
         self.version_lbl_var.set(
             f"  v{APP_VERSION} · Engine {self.basalt_version} · {format_gpu_banner(self.hw_mem)}"
         )
+
+    def _refresh_setup_banner(self) -> None:
+        if not BASALT_EXE.exists():
+            self.setup_msg_var.set(f"Basalt engine (bin\\basalt.exe) not found in {APP_DIR}")
+            if not self.setup_banner.winfo_manager():
+                self.setup_banner.pack(fill=tk.X, pady=(0, 10), before=self.top_row)
+        else:
+            if self.setup_banner.winfo_manager():
+                self.setup_banner.pack_forget()
+
+    def _select_basalt_folder(self) -> None:
+        chosen = filedialog.askdirectory(
+            initialdir=str(APP_DIR if APP_DIR.exists() else EXE_DIR),
+            title="Select Basalt Installation Folder",
+            parent=self.root,
+        )
+        if not chosen:
+            return
+        set_app_dir(Path(chosen), persist=True)
+        load_cached_model_catalog()
+        self.refresh_basalt_version()
+        self._load_profiles()
+        self.profile_combo.configure(values=[label for label, _ in self.profiles])
+        self.profile_var.set(self.profiles[0][0] if self.profiles else "")
+        self._refresh_profile_summary()
+        self._refresh_setup_banner()
+        self._append_log(f">>> Switched Basalt folder to: {APP_DIR}\n")
+
+    def _run_basalt_doctor(self) -> None:
+        if not BASALT_EXE.exists():
+            messagebox.showwarning("Basalt Missing", f"Not found: {BASALT_EXE}\n\nUse the setup banner to select or install Basalt.", parent=self.root)
+            return
+        cmd = [str(BASALT_EXE), "doctor"]
+        cfg_path = self._selected_config_path()
+        if cfg_path and cfg_path.exists():
+            cmd.extend(["--config", str(cfg_path)])
+        if VENV_PYTHON.exists():
+            cmd.extend(["--python", str(VENV_PYTHON)])
+        self._append_log(f"\n>>> Running: {' '.join(cmd)}\n")
+
+        def _worker() -> None:
+            try:
+                res = subprocess.run(
+                    cmd,
+                    cwd=str(APP_DIR),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                out = (res.stdout or "") + (res.stderr or "")
+                self.log_queue.put(out.rstrip() + f"\n<<< Doctor finished (exit {res.returncode})\n")
+            except Exception as exc:
+                self.log_queue.put(f"<<< Doctor failed: {exc}\n")
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _open_updater(self) -> None:
         BasaltUpdaterDialog(self)

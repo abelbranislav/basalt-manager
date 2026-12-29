@@ -4,6 +4,17 @@ All notable changes to **Basalt Manager** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-29
+
+### Added
+- **Basalt Engine Version Switcher** — Replaced latest-only updater with a dropdown of the last 10 GitHub releases (`jesdga95/basalt`) supporting one-click upgrade, reinstall, and rollback (plus fresh `.venv` + `huggingface_hub` bootstrap when installing into a new folder).
+- **First-Run Setup Banner & Folder Picker** — Automatically detects when `bin\basalt.exe` is missing and shows a banner with **Select Basalt Folder...** (persists `basalt_dir` locally) and **Install Basalt Here**.
+- **In-App `Doctor` Button** — Runs `basalt.exe doctor` against the active profile and streams results directly into the Server Log.
+- **Advanced Engine & Routing Controls in Profile Wizard** — Exposed GUI controls for `gpu-mode: tensor` (TP2 on supported multi-GPU MoE models), `resident-budget-gib`, `stall-seconds`, `route-prior`, `route-tail-skip`, and `--grammar on`.
+- **Scrollable Profile Wizard** — Wrapped Profile Wizard cards in a mouse-wheel scrollable canvas so controls never clip on shorter screens.
+- **Model Manager Upgrades** — Added live search box, filter dropdown (`All` / `Installed` / `Not Installed` / `Fits VRAM`), installed/shown counter, **4 Profiles** generator button for any installed model (including split/external packs), and **Delete** button (handles sibling `-02`/`-03` split parts safely).
+- **Reusable `bind_mousewheel()` helper** shared across scrollable dialogs.
+
 ## [1.0.0] - 2026-12-24
 
 ### Added

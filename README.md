@@ -2,19 +2,20 @@
 
 A portable Windows desktop GUI launcher, profile wizard, model downloader, updater, and live monitor for [Basalt](https://github.com/jesdga95/basalt).
 
-**Version:** `1.0.0` · **License:** MIT
+**Version:** `1.1.0` · **License:** MIT
 
 ---
 
 ## Features
 
-- **Visual Profile Wizard** — Create, rename, duplicate, delete, and validate `basalt_config*.json` (v2) profiles without hand-editing JSON.
+- **Visual Profile Wizard** — Create, rename, duplicate, delete, and validate `basalt_config*.json` (v2) profiles in a scrollable GUI without hand-editing JSON, including advanced controls (`tensor` TP2 mode, `resident-budget-gib`, `stall-seconds`, `route-prior`, `route-tail-skip`, `--grammar on`).
 - **Dynamic Hardware Detection** — Automatically detects installed NVIDIA GPUs (via `nvidia-smi`), VRAM, system RAM, and free disk space.
+- **First-Run Setup & `Doctor`** — When launched outside a Basalt folder, pick an existing installation or install Basalt directly; run `basalt doctor` right from the Server Log header.
 - **Memory Fit & Speed Estimator** — Live VRAM/RAM/disk overflow warnings and expected decode speed (`tok/s`) estimates for every profile.
-- **Auto-Updating Model Catalog & Downloader** — Syncs supported models from Basalt's upstream `docs/models/models.json`, resolves `.basalt` packs and sizes from Hugging Face, detects already-downloaded and split (`-01.basalt`) packs across configured directories, and supports smooth mouse-wheel scrolling.
+- **Model Manager (Search, Filter & Cleanup)** — Syncs supported models from Basalt's upstream `docs/models/models.json`, resolves `.basalt` packs and sizes from Hugging Face, detects downloaded/split packs across configured directories, filters by `All` / `Installed` / `Not Installed` / `Fits VRAM`, generates 4 profiles on demand, and deletes packs cleanly (including split parts).
 - **Auto-Generated Hardware Profiles** — After each completed model download, automatically creates 4 tailored profiles: `default`, `max_speed`, `max_context`, and `optimized`.
 - **Split-Pack & Storage Manager** — Split large `.basalt` packs, manage secondary Engram parts across drives via NTFS symlinks, co-locate parts, or rejoin them.
-- **Safe Basalt Engine Updater** — Downloads and installs the latest Windows x64 Basalt release while preserving CUDA/FFmpeg DLLs, models, configs, and `.venv`. Syncs Python dependencies directly from `uv.lock` (falling back to `requirements.txt`).
+- **Basalt Engine Version Switcher** — Upgrade, reinstall, or roll back across the last 10 Windows x64 Basalt releases while preserving CUDA/FFmpeg DLLs, models, configs, and `.venv` (and bootstrapping `.venv` on fresh installs). Syncs Python dependencies directly from `uv.lock`.
 - **LAN Access & API Key Helper** — Toggle `0.0.0.0` LAN exposure, generate/copy `api_key.txt`, and create a Windows Firewall inbound rule for the configured port.
 - **Live Telemetry & Logs** — Real-time `/metrics` cards (decode speed, VRAM hit rate, PCIe/peer share, VRAM experts, active slots, context/KV) alongside the live server log.
 
@@ -24,11 +25,11 @@ A portable Windows desktop GUI launcher, profile wizard, model downloader, updat
 
 ### Option 1: Portable Executable (Recommended)
 
-1. Download `BasaltManager-v1.0.0-win64-portable.exe` from **Releases** (and optionally verify it against `SHA256SUMS.txt`).
+1. Download `BasaltManager-v1.1.0-win64-portable.exe` from **Releases** (and optionally verify it against `SHA256SUMS.txt`).
 2. Place it inside your Basalt folder (next to `bin\basalt.exe` and `.venv\`), then double-click to launch.
 3. Alternatively, run it from any location pointing at your Basalt directory:
    ```powershell
-   .\BasaltManager-v1.0.0-win64-portable.exe --dir "D:\Path\To\Basalt"
+   .\BasaltManager-v1.1.0-win64-portable.exe --dir "D:\Path\To\Basalt"
    ```
 
 ### Option 2: Run From Source
@@ -46,7 +47,7 @@ python .\basalt_manager.pyw --dir "D:\Path\To\Basalt"
 | Flag | Description |
 | :--- | :--- |
 | `--dir <path>` | Path to your Basalt installation directory (defaults to the `.exe` or script folder). |
-| `--version` | Prints `Basalt Manager v1.0.0` and exits. |
+| `--version` | Prints `Basalt Manager v1.1.0` and exits. |
 | `--smoke-test <file.json>` | Writes a JSON self-check report (version, frozen state, detected GPUs, Basalt engine version) and exits without opening the GUI. |
 
 ---
