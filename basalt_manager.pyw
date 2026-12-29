@@ -2199,8 +2199,9 @@ class ModelDownloaderDialog(tk.Toplevel):
             ).pack(fill=tk.X)
 
     def _generate_profiles_for(self, meta: dict, installed_path: Path) -> None:
+        catalog_name = str(meta.get("filename") or installed_path.name)
         created = auto_create_model_profiles(
-            installed_path.name,
+            catalog_name,
             hw=self.app.hw_mem,
             port=self.app._safe_port(),
             model_path=installed_path,
@@ -3542,11 +3543,15 @@ class ProfileEditorDialog(tk.Toplevel):
         self.workers_label = tk.StringVar(value=WORKER_OPTIONS[0][0])
         self.adapt_label = tk.StringVar(value=ADAPT_OPTIONS[1][0])
 
-        # Advanced engine & routing controls
-        self.resident_budget_label = tk.StringVar(value=RESIDENT_BUDGET_OPTIONS[0][0])
-        self.stall_seconds_label = tk.StringVar(value=STALL_SECONDS_OPTIONS[0][0])
-        self.route_prior_label = tk.StringVar(value=ROUTE_PRIOR_OPTIONS[0][0])
-        self.route_tail_skip_label = tk.StringVar(value=ROUTE_TAIL_SKIP_OPTIONS[0][0])
+        # Advanced engine & routing controls (per-dialog lists preserve custom values not in presets)
+        self._rb_options = list(RESIDENT_BUDGET_OPTIONS)
+        self._ss_options = list(STALL_SECONDS_OPTIONS)
+        self._rp_options = list(ROUTE_PRIOR_OPTIONS)
+        self._rt_options = list(ROUTE_TAIL_SKIP_OPTIONS)
+        self.resident_budget_label = tk.StringVar(value=self._rb_options[0][0])
+        self.stall_seconds_label = tk.StringVar(value=self._ss_options[0][0])
+        self.route_prior_label = tk.StringVar(value=self._rp_options[0][0])
+        self.route_tail_skip_label = tk.StringVar(value=self._rt_options[0][0])
         self.grammar_var = tk.BooleanVar(value=False)
 
         self.new_name_var = tk.StringVar(value="custom")
@@ -3904,48 +3909,49 @@ class ProfileEditorDialog(tk.Toplevel):
         f_rb = tk.Frame(adv_grid, bg=CARD)
         f_rb.grid(row=0, column=0, sticky="ew", padx=(0, 6), pady=(0, 6))
         ttk.Label(f_rb, text="RAM Expert Cap (resident-budget-gib):", style="Muted.TLabel").pack(anchor="w", pady=(0, 3))
-        rb_cb = ttk.Combobox(
+        self.rb_cb = ttk.Combobox(
             f_rb,
             textvariable=self.resident_budget_label,
-            values=[x[0] for x in RESIDENT_BUDGET_OPTIONS],
+            values=[x[0] for x in self._rb_options],
             state="readonly",
         )
-        rb_cb.pack(fill=tk.X)
-        rb_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_live_estimates())
+        self.rb_cb.pack(fill=tk.X)
+        self.rb_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_live_estimates())
 
         f_st = tk.Frame(adv_grid, bg=CARD)
         f_st.grid(row=0, column=1, sticky="ew", padx=(6, 0), pady=(0, 6))
         ttk.Label(f_st, text="Stall Watchdog (stall-seconds):", style="Muted.TLabel").pack(anchor="w", pady=(0, 3))
-        ttk.Combobox(
+        self.ss_cb = ttk.Combobox(
             f_st,
             textvariable=self.stall_seconds_label,
-            values=[x[0] for x in STALL_SECONDS_OPTIONS],
+            values=[x[0] for x in self._ss_options],
             state="readonly",
-        ).pack(fill=tk.X)
+        )
+        self.ss_cb.pack(fill=tk.X)
 
         f_rp = tk.Frame(adv_grid, bg=CARD)
         f_rp.grid(row=1, column=0, sticky="ew", padx=(0, 6))
         ttk.Label(f_rp, text="Route Prior (route-prior — lossy GPU bias):", style="Muted.TLabel").pack(anchor="w", pady=(0, 3))
-        rp_cb = ttk.Combobox(
+        self.rp_cb = ttk.Combobox(
             f_rp,
             textvariable=self.route_prior_label,
-            values=[x[0] for x in ROUTE_PRIOR_OPTIONS],
+            values=[x[0] for x in self._rp_options],
             state="readonly",
         )
-        rp_cb.pack(fill=tk.X)
-        rp_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_live_estimates())
+        self.rp_cb.pack(fill=tk.X)
+        self.rp_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_live_estimates())
 
         f_rt = tk.Frame(adv_grid, bg=CARD)
         f_rt.grid(row=1, column=1, sticky="ew", padx=(6, 0))
         ttk.Label(f_rt, text="Route Tail Skip (route-tail-skip — lossy speedup):", style="Muted.TLabel").pack(anchor="w", pady=(0, 3))
-        rt_cb = ttk.Combobox(
+        self.rt_cb = ttk.Combobox(
             f_rt,
             textvariable=self.route_tail_skip_label,
-            values=[x[0] for x in ROUTE_TAIL_SKIP_OPTIONS],
+            values=[x[0] for x in self._rt_options],
             state="readonly",
         )
-        rt_cb.pack(fill=tk.X)
-        rt_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_live_estimates())
+        self.rt_cb.pack(fill=tk.X)
+        self.rt_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_live_estimates())
 
         ttk.Checkbutton(
             c_adv,
@@ -4235,38 +4241,40 @@ class ProfileEditorDialog(tk.Toplevel):
         else:
             self.adapt_label.set(ADAPT_OPTIONS[1][0])
 
-        # Advanced engine & routing fields
+        # Advanced engine & routing fields (preserve custom values not in presets)
+        def _set_adv_choice(options: list[tuple[str, object]], cb: ttk.Combobox, var: tk.StringVar, val, suffix: str = "", tol: float = 0.001) -> None:
+            if val is None:
+                var.set(options[0][0])
+                return
+            num = float(val)
+            match = next((lbl for lbl, v in options if v is not None and abs(float(v) - num) < tol), None)
+            if match is not None:
+                var.set(match)
+                return
+            custom_lbl = f"Custom ({val}{suffix})"
+            options.append((custom_lbl, val))
+            cb.configure(values=[x[0] for x in options])
+            var.set(custom_lbl)
+
         rb = e.get("resident-budget-gib")
-        if rb is not None:
-            rb_f = float(rb)
-            rb_match = next((lbl for lbl, v in RESIDENT_BUDGET_OPTIONS if v is not None and abs(float(v) - rb_f) < 0.01), None)
-            self.resident_budget_label.set(rb_match or RESIDENT_BUDGET_OPTIONS[0][0])
-        else:
-            self.resident_budget_label.set(RESIDENT_BUDGET_OPTIONS[0][0])
+        _set_adv_choice(self._rb_options, self.rb_cb, self.resident_budget_label, rb, " GiB", tol=0.01)
 
         ss = e.get("stall-seconds")
-        if ss is not None:
-            ss_i = int(ss)
-            ss_match = next((lbl for lbl, v in STALL_SECONDS_OPTIONS if v is not None and int(v) == ss_i), None)
-            self.stall_seconds_label.set(ss_match or STALL_SECONDS_OPTIONS[0][0])
-        else:
-            self.stall_seconds_label.set(STALL_SECONDS_OPTIONS[0][0])
+        _set_adv_choice(self._ss_options, self.ss_cb, self.stall_seconds_label, int(ss) if ss is not None else None, "s", tol=0.5)
 
         rp = e.get("route-prior")
         if rp is not None and rp is not False:
-            rp_f = 0.1 if rp is True else float(rp)
-            rp_match = next((lbl for lbl, v in ROUTE_PRIOR_OPTIONS if v is not None and abs(float(v) - rp_f) < 0.001), None)
-            self.route_prior_label.set(rp_match or ROUTE_PRIOR_OPTIONS[0][0])
+            rp_val = 0.1 if rp is True else float(rp)
+            _set_adv_choice(self._rp_options, self.rp_cb, self.route_prior_label, rp_val, "", tol=0.001)
         else:
-            self.route_prior_label.set(ROUTE_PRIOR_OPTIONS[0][0])
+            self.route_prior_label.set(self._rp_options[0][0])
 
         rt = e.get("route-tail-skip")
         if rt is not None and rt is not False:
-            rt_i = 5 if rt is True else int(rt)
-            rt_match = next((lbl for lbl, v in ROUTE_TAIL_SKIP_OPTIONS if v is not None and int(v) == rt_i), None)
-            self.route_tail_skip_label.set(rt_match or ROUTE_TAIL_SKIP_OPTIONS[0][0])
+            rt_val = 5 if rt is True else int(rt)
+            _set_adv_choice(self._rt_options, self.rt_cb, self.route_tail_skip_label, rt_val, "", tol=0.5)
         else:
-            self.route_tail_skip_label.set(ROUTE_TAIL_SKIP_OPTIONS[0][0])
+            self.route_tail_skip_label.set(self._rt_options[0][0])
 
         self.grammar_var.set(str(e.get("grammar", "")).lower() == "on")
 
@@ -4459,16 +4467,16 @@ class ProfileEditorDialog(tk.Toplevel):
         if mode == "peer":
             e["peer-reserve-mib"] = int(self._lookup(PEER_RESERVE_OPTIONS, self.peer_reserve_label.get()))
 
-        rb_val = self._lookup(RESIDENT_BUDGET_OPTIONS, self.resident_budget_label.get())
+        rb_val = self._lookup(self._rb_options, self.resident_budget_label.get())
         if rb_val is not None:
             e["resident-budget-gib"] = rb_val
-        ss_val = self._lookup(STALL_SECONDS_OPTIONS, self.stall_seconds_label.get())
+        ss_val = self._lookup(self._ss_options, self.stall_seconds_label.get())
         if ss_val is not None:
             e["stall-seconds"] = int(ss_val)
-        rp_val = self._lookup(ROUTE_PRIOR_OPTIONS, self.route_prior_label.get())
+        rp_val = self._lookup(self._rp_options, self.route_prior_label.get())
         if rp_val is not None:
             e["route-prior"] = float(rp_val)
-        rt_val = self._lookup(ROUTE_TAIL_SKIP_OPTIONS, self.route_tail_skip_label.get())
+        rt_val = self._lookup(self._rt_options, self.route_tail_skip_label.get())
         if rt_val is not None:
             e["route-tail-skip"] = int(rt_val)
         if self.grammar_var.get():
