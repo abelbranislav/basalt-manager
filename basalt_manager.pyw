@@ -2027,6 +2027,11 @@ def _profile_speed_fingerprint(cfg_data: dict) -> str:
         "route-tail-skip": e.get("route-tail-skip"),
         "resident-budget-gib": e.get("resident-budget-gib"),
         "ram-reserve-mib": e.get("ram-reserve-mib"),
+        "vram-reserve-mib": e.get("vram-reserve-mib"),
+        "peer-reserve-mib": e.get("peer-reserve-mib"),
+        "kv-resident": m.get("kv-resident", e.get("kv-resident")),
+        "ple-io": m.get("ple-io", e.get("ple-io")),
+        "resident-experts": e.get("resident-experts"),
     }
     return json.dumps(key_obj, sort_keys=True, separators=(",", ":"))
 
@@ -2066,6 +2071,150 @@ def save_speed_calibration(
     except Exception:
         pass
     return entry
+
+
+def _metrics_req_key(entry: dict) -> tuple | None:
+    """Return a hashable identity tuple for a /metrics request row, or None if missing."""
+    if not isinstance(entry, dict):
+        return None
+    rid = entry.get("id")
+    ts = entry.get("time") if entry.get("time") is not None else entry.get("ts")
+    path = entry.get("path")
+    if rid is None and ts is None and path is None:
+        return None
+    return (rid, ts, path)
+
+
+def _select_new_metrics_entry(
+    reqs_after: list,
+    before_keys: set,
+    before_ok: bool,
+    expected_path: str = "/v1/chat/completions",
+) -> dict | None:
+    """Return the newest /metrics entry only if it is genuinely new, matches expected_path, and succeeded."""
+    if not before_ok or not reqs_after:
+        return None
+    top = reqs_after[0]
+    if not isinstance(top, dict):
+        return None
+    key = _metrics_req_key(top)
+    if key is None or key in before_keys:
+        return None
+    path = top.get("path")
+    if path is not None and str(path) != expected_path:
+        return None
+    finish = str(top.get("finish") or "").lower()
+    if finish in ("error", "cancelled", "canceled", "timeout"):
+        return None
+    return top
+
+
+def _extract_metrics_speeds(entry: dict) -> tuple[float | None, float | None]:
+    """Extract (decode_tok_s, prompt_tok_s) from a Basalt /metrics request entry."""
+    eng_tg: float | None = None
+    raw_tg = entry.get("decode_tok_s")
+    if isinstance(raw_tg, (int, float)) and raw_tg > 0:
+        eng_tg = float(raw_tg)
+
+    eng_pp: float | None = None
+    raw_pp = entry.get("prompt_tok_s")
+    if isinstance(raw_pp, (int, float)) and raw_pp > 0:
+        eng_pp = float(raw_pp)
+    else:
+        p_tok = entry.get("prompt_tokens")
+        p_ms = entry.get("prompt_ms")
+        if isinstance(p_tok, (int, float)) and p_tok > 0 and isinstance(p_ms, (int, float)) and p_ms > 0:
+            eng_pp = float(p_tok) / (float(p_ms) / 1000.0)
+    return eng_tg, eng_pp
+
+
+def _parse_quick_test_sse(raw_lines, t_start: float, now_fn=time.perf_counter) -> dict:
+    """Parse OpenAI-compatible SSE chat completion stream, rejecting errors or empty/incomplete streams."""
+    event_type = ""
+    saw_done = False
+    finish_reason: str | None = None
+    t_first: float | None = None
+    out_chunks = 0
+    out_chars = 0
+    usage_comp_tokens: int | None = None
+    timings_decode: float | None = None
+    timings_prompt: float | None = None
+
+    for raw_line in raw_lines:
+        line = raw_line.decode("utf-8", errors="replace").strip() if isinstance(raw_line, (bytes, bytearray)) else str(raw_line).strip()
+        if not line:
+            event_type = ""
+            continue
+        if line.startswith("event:"):
+            event_type = line[6:].strip()
+            continue
+        if not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if data_str == "[DONE]":
+            saw_done = True
+            break
+        try:
+            chunk = json.loads(data_str)
+        except Exception:
+            if event_type.lower() == "error":
+                raise RuntimeError(f"Stream error: {data_str[:300]}")
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        err_obj = chunk.get("error")
+        if event_type.lower() == "error" or err_obj:
+            if isinstance(err_obj, dict):
+                msg = str(err_obj.get("message") or json.dumps(err_obj))
+            elif err_obj is not None:
+                msg = str(err_obj)
+            else:
+                msg = json.dumps(chunk)
+            raise RuntimeError(f"Stream error: {msg[:300]}")
+        usage = chunk.get("usage")
+        if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), (int, float)):
+            usage_comp_tokens = int(usage["completion_tokens"])
+        timings = chunk.get("timings")
+        if isinstance(timings, dict):
+            if isinstance(timings.get("predicted_per_second"), (int, float)):
+                timings_decode = float(timings["predicted_per_second"])
+            if isinstance(timings.get("prompt_per_second"), (int, float)):
+                timings_prompt = float(timings["prompt_per_second"])
+        choices = chunk.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            fr = choices[0].get("finish_reason")
+            if fr is not None:
+                finish_reason = str(fr)
+                if finish_reason.lower() == "error":
+                    raise RuntimeError("Generation finished with error.")
+            delta = choices[0].get("delta") or {}
+            if isinstance(delta, dict):
+                txt = str(delta.get("content") or "") + str(delta.get("reasoning_content") or "")
+                if txt:
+                    if t_first is None:
+                        t_first = now_fn()
+                    out_chunks += 1
+                    out_chars += len(txt)
+
+    t_end = now_fn()
+    has_output = (out_chunks > 0) or (usage_comp_tokens is not None and usage_comp_tokens > 0)
+    if not has_output:
+        raise RuntimeError("Quick Test received no generated output tokens.")
+    if not saw_done and (finish_reason or "").lower() not in ("stop", "length"):
+        raise RuntimeError("Quick Test stream ended before completion.")
+
+    total_s = max(0.01, t_end - t_start)
+    ttft_s = max(0.0, t_first - t_start) if t_first is not None else total_s
+    decode_s = max(0.01, t_end - t_first) if t_first is not None else total_s
+    est_tokens = usage_comp_tokens if (usage_comp_tokens and usage_comp_tokens > 0) else max(out_chunks, out_chars // 4)
+    tg_tps = timings_decode if (timings_decode and timings_decode > 0) else (est_tokens / decode_s)
+    return {
+        "ttft_s": ttft_s,
+        "tg_tps": tg_tps,
+        "pp_tps": timings_prompt,
+        "out_chunks": out_chunks,
+        "est_tokens": est_tokens,
+    }
 
 
 def estimate_profile_speed(
@@ -5226,6 +5375,8 @@ class BasaltManagerApp:
         self.profiles: list[tuple[str, Path]] = []
         self.running_port = 8091
         self.running_lan = False
+        self.running_cfg_name: str | None = None
+        self.running_cfg_data: dict | None = None
 
         mgr_cfg = load_manager_settings()
         self.minimize_to_tray_var = tk.BooleanVar(value=bool(mgr_cfg.get("minimize_to_tray", False)))
@@ -5871,8 +6022,11 @@ class BasaltManagerApp:
             return
 
         # Check if configured model pack exists and fits memory before launching
+        launched_data: dict | None = None
         try:
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                launched_data = copy.deepcopy(data)
             model_rel = str(data.get("models", [{}])[0].get("model", ""))
             if model_rel and not (APP_DIR / model_rel).exists():
                 meta = find_catalog_entry(model_rel)
@@ -5985,6 +6139,8 @@ class BasaltManagerApp:
             messagebox.showerror("Start Error", str(exc))
             return
 
+        self.running_cfg_name = cfg_path.name
+        self.running_cfg_data = launched_data
         self._set_badge("STARTING...", AMBER)
         threading.Thread(target=self._read_proc_output, args=(self.proc,), daemon=True).start()
 
@@ -6011,6 +6167,8 @@ class BasaltManagerApp:
         except Exception as exc:
             self._append_log(f"Stop error: {exc}\n")
         self.proc = None
+        self.running_cfg_name = None
+        self.running_cfg_data = None
         self._set_badge("STOPPED", MUTED)
 
     def _restart_server(self) -> None:
@@ -6342,14 +6500,13 @@ class BasaltManagerApp:
             return
         self.quick_test_running = True
         self.quick_test_btn.configure(state=tk.DISABLED, text="Testing...")
-        cfg_path = self._selected_config_path()
-        cfg_name = cfg_path.name if cfg_path else None
-        cfg_data: dict | None = None
-        if cfg_path and cfg_path.exists():
-            try:
-                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            except Exception:
-                cfg_data = None
+        managed_running = self.proc is not None and self.proc.poll() is None
+        if managed_running and self.running_cfg_name and isinstance(self.running_cfg_data, dict):
+            cfg_name: str | None = self.running_cfg_name
+            cfg_data: dict | None = copy.deepcopy(self.running_cfg_data)
+        else:
+            cfg_name = None
+            cfg_data = None
         port = self._active_port()
         key = self.key_var.get().strip()
         self._append_log(f"\n>>> Running Quick Test & Speed Calibration against http://127.0.0.1:{port} ...\n")
@@ -6369,17 +6526,20 @@ class BasaltManagerApp:
                     raise RuntimeError("/v1/models returned no loaded models.")
                 model_id = str(data_list[0].get("id") or "")
 
-                # 2. Snapshot latest metrics request entry
-                before_top = None
+                # 2. Snapshot existing /metrics request keys so stale entries are never reused
+                before_keys: set = set()
+                before_ok = False
                 try:
                     met_req = urllib.request.Request(f"http://127.0.0.1:{port}/metrics", headers=headers)
                     with urllib.request.urlopen(met_req, timeout=3.0) as resp:
                         met_before = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    reqs_before = met_before.get("requests") or []
-                    if reqs_before:
-                        before_top = reqs_before[0].get("id") or reqs_before[0].get("ts")
+                    before_ok = True
+                    for entry in met_before.get("requests") or []:
+                        ek = _metrics_req_key(entry)
+                        if ek is not None:
+                            before_keys.add(ek)
                 except Exception:
-                    pass
+                    before_ok = False
 
                 # 3. Stream a short deterministic prompt
                 payload = {
@@ -6404,67 +6564,30 @@ class BasaltManagerApp:
                     method="POST",
                 )
                 t_start = time.perf_counter()
-                t_first: float | None = None
-                out_chunks = 0
-                out_chars = 0
-                usage_comp_tokens: int | None = None
-                timings_decode: float | None = None
-                timings_prompt: float | None = None
                 with urllib.request.urlopen(c_req, timeout=90.0) as resp:
-                    for raw_line in resp:
-                        line = raw_line.decode("utf-8", errors="replace").strip()
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data_str = line[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(data_str)
-                        except Exception:
-                            continue
-                        usage = chunk.get("usage")
-                        if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), (int, float)):
-                            usage_comp_tokens = int(usage["completion_tokens"])
-                        timings = chunk.get("timings")
-                        if isinstance(timings, dict):
-                            if isinstance(timings.get("predicted_per_second"), (int, float)):
-                                timings_decode = float(timings["predicted_per_second"])
-                            if isinstance(timings.get("prompt_per_second"), (int, float)):
-                                timings_prompt = float(timings["prompt_per_second"])
-                        choices = chunk.get("choices") or []
-                        if choices:
-                            delta = choices[0].get("delta") or {}
-                            txt = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
-                            if txt:
-                                if t_first is None:
-                                    t_first = time.perf_counter()
-                                out_chunks += 1
-                                out_chars += len(txt)
-                t_end = time.perf_counter()
+                    parsed = _parse_quick_test_sse(resp, t_start)
 
-                total_s = max(0.01, t_end - t_start)
-                ttft_s = (t_first - t_start) if t_first is not None else total_s
-                decode_s = max(0.01, t_end - t_first) if t_first is not None else total_s
-                est_tokens = usage_comp_tokens if (usage_comp_tokens and usage_comp_tokens > 0) else max(out_chunks, out_chars // 4, 1)
-                tg_tps = timings_decode if (timings_decode and timings_decode > 0) else (est_tokens / decode_s)
-                pp_tps = timings_prompt
+                ttft_s = float(parsed["ttft_s"])
+                tg_tps = float(parsed["tg_tps"])
+                pp_tps = parsed["pp_tps"]
 
-                # 4. Prefer engine-reported speeds from /metrics if a new request entry appeared
+                # 4. Prefer engine-reported speeds from /metrics ONLY when a genuinely new request appeared
                 try:
                     met_req = urllib.request.Request(f"http://127.0.0.1:{port}/metrics", headers=headers)
                     with urllib.request.urlopen(met_req, timeout=3.0) as resp:
                         met_after = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    reqs_after = met_after.get("requests") or []
-                    if reqs_after:
-                        top = reqs_after[0]
-                        after_top = top.get("id") or top.get("ts")
-                        if before_top is None or after_top != before_top or len(reqs_after) > 0:
-                            eng_tg = top.get("decode_tok_s")
-                            eng_pp = top.get("prompt_tok_s")
-                            if isinstance(eng_tg, (int, float)) and eng_tg > 0:
-                                tg_tps = float(eng_tg)
-                            if isinstance(eng_pp, (int, float)) and eng_pp > 0:
-                                pp_tps = float(eng_pp)
+                    new_entry = _select_new_metrics_entry(
+                        met_after.get("requests") or [],
+                        before_keys,
+                        before_ok,
+                        expected_path="/v1/chat/completions",
+                    )
+                    if new_entry is not None:
+                        eng_tg, eng_pp = _extract_metrics_speeds(new_entry)
+                        if eng_tg is not None:
+                            tg_tps = eng_tg
+                        if eng_pp is not None:
+                            pp_tps = eng_pp
                 except Exception:
                     pass
 
@@ -6498,6 +6621,7 @@ class BasaltManagerApp:
         auth_txt = "API key sent" if res.get("auth_used") else "local (no key)"
 
         saved_msg = ""
+        calibrated = False
         if res.get("cfg_name") and isinstance(res.get("cfg_data"), dict):
             save_speed_calibration(
                 res["cfg_name"],
@@ -6508,7 +6632,10 @@ class BasaltManagerApp:
                 model_id=model_id,
             )
             saved_msg = f"\nSaved calibration for {res['cfg_name']}."
+            calibrated = True
             self._refresh_profile_summary()
+        else:
+            saved_msg = "\nCalibration not saved (server not launched from Basalt Manager)."
 
         summary = (
             f"Model: {model_id}\n"
@@ -6520,7 +6647,7 @@ class BasaltManagerApp:
         )
         self._append_log(
             f"[quick-test] Model={model_id} · TTFT={ttft:.2f}s · pp={pp_txt} · tg={tg:.1f} tok/s"
-            f"{' · calibrated' if saved_msg else ''}\n"
+            f"{' · calibrated' if calibrated else ' · not calibrated (external server)'}\n"
         )
         messagebox.showinfo("Quick Test & Calibration", summary, parent=self.root)
 
@@ -6657,6 +6784,8 @@ class BasaltManagerApp:
         if self.proc is not None and self.proc.poll() is None:
             self._set_badge("STARTING...", AMBER)
         else:
+            self.running_cfg_name = None
+            self.running_cfg_data = None
             self._set_badge("STOPPED", MUTED)
             for v in self.metric_vars.values():
                 v.set("—")
