@@ -4,6 +4,18 @@ All notable changes to **Basalt Manager** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-29
+
+### Added
+- **System Tray & Background Server Mode** — Pure-stdlib Windows system tray icon (`Win32TrayIcon` via `ctypes`, zero third-party dependencies) with double-click restore and context menu (`Show`, `Start`, `Stop`, `Restart`, `Sleep / Wake`, `Open Web UI`, `Quit`), plus a header **Tray** button, **Minimize to tray on close**, and **Auto-start last profile** checkboxes persisted in `manager_settings.json`.
+- **Live GPU VRAM, Temperature & System RAM Bars** — Compact color-coded hardware bars inside the **LIVE TELEMETRY** card showing real-time per-GPU VRAM usage and temperature (via `nvidia-smi`) alongside system RAM usage (via Win32 `GlobalMemoryStatusEx`). Polling pauses automatically while hidden in the tray.
+- **Quick Test & Speed Calibration** — One-click **Quick Test** button that verifies `/v1/models` connectivity/auth, streams a short `/v1/chat/completions` benchmark prompt, reports real **TTFT**, **prefill (`pp tok/s`)**, and **decode (`tg tok/s`)**, and persists measurements per profile in `speed_calibration.json` (gitignored). `estimate_profile_speed()` displays `✓ Measured` speeds whenever the profile fingerprint matches, falling back to heuristics if key settings change.
+- **Sleep / Wake & Live VRAM Reserve Controls** — Added **Sleep / Wake** (`POST /sleep`, `POST /wake`) and **Live VRAM** (`POST /v1/vram` with `{"reserve_mib": N | null}`) controls directly in the main window, syncing sleeping state with `/metrics` and the tray menu.
+
+### Fixed
+- **Accurate System RAM Detection** — Switched `probe_hardware_memory()` to Windows `GlobalMemoryStatusEx` via `ctypes` so machines without `psutil` report exact installed and available RAM instead of falling back to a hardcoded default.
+- **Settings Key Preservation** — `save_manager_settings()` now merges into the existing `manager_settings.json` instead of overwriting it, preserving keys such as `basalt_dir` when running alongside the executable.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added

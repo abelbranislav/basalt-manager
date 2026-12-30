@@ -57,3 +57,17 @@ Use **✂ Split & Storage** to manage large multi-part `.basalt` models (such as
 - By default, Basalt binds only to `127.0.0.1:<port>`.
 - Enabling **Expose to Local Network (0.0.0.0)** requires an API key stored locally in `api_key.txt` (generated automatically if missing, gitignored).
 - Click **Open Firewall Port (LAN)** to add a Windows Firewall inbound rule on the **Private** network profile for the selected port.
+
+---
+
+## Manager Settings, Speed Calibration & Runtime Controls
+
+- **`manager_settings.json`** (gitignored) stores local manager preferences alongside directory settings:
+  - `weights_dir` / `engram_dir` / `default_max_part_gb` — Storage & split defaults.
+  - `minimize_to_tray` — Hide Basalt Manager to the Windows notification area when closing the window.
+  - `auto_start_last_profile` — Automatically launch the last started profile on app startup.
+  - `last_profile` — Filename of the most recently launched profile config.
+  - `basalt_dir` — Remembered Basalt installation path when running from outside a Basalt folder.
+- **`speed_calibration.json`** (gitignored) stores measured decode (`tg_tps`), prefill (`pp_tps`), and `ttft_s` results captured by **⚡ Quick Test**. Each entry includes a fingerprint of key model/GPU/context/KV/drafter/routing fields so edits automatically invalidate stale measurements.
+- **Sleep / Wake** calls `POST /sleep` and `POST /wake` on the local Basalt server (using the active API key when configured) to park/restore VRAM in system RAM without stopping the process.
+- **Live VRAM Reserve** calls `POST /v1/vram` with `{"reserve_mib": <int | null>}` to adjust VRAM headroom dynamically (`null` resets to the starting reserve). Requires the model to be running with `--vram-elastic`.

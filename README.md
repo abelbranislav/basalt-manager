@@ -2,7 +2,7 @@
 
 A portable Windows desktop GUI launcher, profile wizard, model downloader, updater, and live monitor for [Basalt](https://github.com/jesdga95/basalt).
 
-**Version:** `1.1.0` · **License:** MIT
+**Version:** `1.2.0` · **License:** MIT
 
 ---
 
@@ -17,7 +17,10 @@ A portable Windows desktop GUI launcher, profile wizard, model downloader, updat
 - **Split-Pack & Storage Manager** — Split large `.basalt` packs, manage secondary Engram parts across drives via NTFS symlinks, co-locate parts, or rejoin them.
 - **Basalt Engine Version Switcher** — Upgrade, reinstall, or roll back across the last 10 Windows x64 Basalt releases while preserving CUDA/FFmpeg DLLs, models, configs, and `.venv` (and bootstrapping `.venv` on fresh installs). Syncs Python dependencies directly from `uv.lock`.
 - **LAN Access & API Key Helper** — Toggle `0.0.0.0` LAN exposure, generate/copy `api_key.txt`, and create a Windows Firewall inbound rule for the configured port.
-- **Live Telemetry & Logs** — Real-time `/metrics` cards (decode speed, VRAM hit rate, PCIe/peer share, VRAM experts, active slots, context/KV) alongside the live server log.
+- **Live Telemetry, Hardware Bars & Logs** — Real-time `/metrics` cards (decode speed, VRAM hit rate, PCIe/peer share, VRAM experts, active slots, context/KV), live per-GPU VRAM/temperature and system RAM progress bars (`nvidia-smi` + `GlobalMemoryStatusEx`), and the live server log.
+- **System Tray & Background Mode** — Pure-stdlib Windows tray icon (`Tray` button, optional **Minimize to tray on close**, **Auto-start last profile**) with quick Start/Stop/Restart/Sleep/Wake/Web UI/Quit menu actions.
+- **Quick Test & Speed Calibration** — One-click **Quick Test** verifies `/v1/models` and `/v1/chat/completions`, measures real TTFT, prefill (`pp`), and decode (`tg`) speed, and saves per-profile calibration in `speed_calibration.json` so profiles show `✓ Measured` speeds instead of estimates.
+- **Sleep / Wake & Live VRAM Controls** — Park/restore model VRAM via `POST /sleep` & `POST /wake` and tune `--vram-elastic` reserves on the fly via `POST /v1/vram`.
 
 ---
 
@@ -25,11 +28,11 @@ A portable Windows desktop GUI launcher, profile wizard, model downloader, updat
 
 ### Option 1: Portable Executable (Recommended)
 
-1. Download `BasaltManager-v1.1.0-win64-portable.exe` from **Releases** (and optionally verify it against `SHA256SUMS.txt`).
+1. Download `BasaltManager-v1.2.0-win64-portable.exe` from **Releases** (and optionally verify it against `SHA256SUMS.txt`).
 2. Place it inside your Basalt folder (next to `bin\basalt.exe` and `.venv\`), then double-click to launch.
 3. Alternatively, run it from any location pointing at your Basalt directory:
    ```powershell
-   .\BasaltManager-v1.1.0-win64-portable.exe --dir "D:\Path\To\Basalt"
+   .\BasaltManager-v1.2.0-win64-portable.exe --dir "D:\Path\To\Basalt"
    ```
 
 ### Option 2: Run From Source
@@ -47,7 +50,7 @@ python .\basalt_manager.pyw --dir "D:\Path\To\Basalt"
 | Flag | Description |
 | :--- | :--- |
 | `--dir <path>` | Path to your Basalt installation directory (defaults to the `.exe` or script folder). |
-| `--version` | Prints `Basalt Manager v1.1.0` and exits. |
+| `--version` | Prints `Basalt Manager v1.2.0` and exits. |
 | `--smoke-test <file.json>` | Writes a JSON self-check report (version, frozen state, detected GPUs, Basalt engine version) and exits without opening the GUI. |
 
 ---
@@ -76,7 +79,7 @@ Basalt Manager follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.
   - GitHub (`api.github.com` / `raw.githubusercontent.com`) for Basalt release checks and `docs/models/models.json`.
   - Hugging Face (`huggingface.co`) for model file metadata and user-initiated downloads.
   - Your local Basalt server (`127.0.0.1:<port>`) for live `/metrics`.
-- **Secrets stay local:** `api_key.txt`, `manager_settings.json`, `model_catalog_cache.json`, `basalt_config*.json`, and `*.totals.json` are excluded in `.gitignore`. Never commit them to a public repository.
+- **Secrets stay local:** `api_key.txt`, `manager_settings.json`, `model_catalog_cache.json`, `speed_calibration.json`, `basalt_config*.json`, and `*.totals.json` are excluded in `.gitignore`. Never commit them to a public repository.
 - This repository does **not** bundle Basalt binaries, CUDA/FFmpeg DLLs, or model weights.
 
 ---
