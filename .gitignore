@@ -13,6 +13,7 @@ version_info.txt
 api_key.txt
 manager_settings.json
 model_catalog_cache.json
+speed_calibration.json
 basalt_config*.json
 *.totals.json
 *.basalt

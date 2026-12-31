@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import json
 import os
 import queue
@@ -23,7 +24,7 @@ import webbrowser
 import zipfile
 
 APP_NAME = "Basalt Manager"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 EXE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 
 
@@ -61,18 +62,22 @@ GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/jesdga95/basalt/releas
 GITHUB_RELEASES_API = "https://api.github.com/repos/jesdga95/basalt/releases?per_page=10"
 MODELS_JSON_URL = "https://raw.githubusercontent.com/jesdga95/basalt/main/docs/models/models.json"
 MODEL_CATALOG_CACHE_FILE = APP_DIR / "model_catalog_cache.json"
+SPEED_CALIBRATION_FILE = APP_DIR / "speed_calibration.json"
 
 DEFAULT_MANAGER_SETTINGS = {
     "weights_dir": str(MODELS_DIR),
     "engram_dir": str(MODELS_DIR / "engram"),
     "default_max_part_gb": 150.0,
+    "minimize_to_tray": False,
+    "auto_start_last_profile": False,
+    "last_profile": "",
 }
 
 
 def set_app_dir(new_dir: Path, persist: bool = False) -> None:
     """Switch active Basalt installation directory at runtime and update all derived paths."""
     global APP_DIR, MODELS_DIR, SETTINGS_FILE, BASALT_EXE
-    global VENV_PYTHON, VENV_PIP, VENV_HF, API_KEY_FILE, MODEL_CATALOG_CACHE_FILE
+    global VENV_PYTHON, VENV_PIP, VENV_HF, API_KEY_FILE, MODEL_CATALOG_CACHE_FILE, SPEED_CALIBRATION_FILE
     resolved = Path(new_dir).expanduser().resolve()
     APP_DIR = resolved
     MODELS_DIR = APP_DIR / "models"
@@ -83,6 +88,7 @@ def set_app_dir(new_dir: Path, persist: bool = False) -> None:
     VENV_HF = APP_DIR / ".venv" / "Scripts" / "hf.exe"
     API_KEY_FILE = APP_DIR / "api_key.txt"
     MODEL_CATALOG_CACHE_FILE = APP_DIR / "model_catalog_cache.json"
+    SPEED_CALIBRATION_FILE = APP_DIR / "speed_calibration.json"
     DEFAULT_MANAGER_SETTINGS["weights_dir"] = str(MODELS_DIR)
     DEFAULT_MANAGER_SETTINGS["engram_dir"] = str(MODELS_DIR / "engram")
     if persist:
@@ -109,7 +115,15 @@ def load_manager_settings() -> dict:
             raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 for k in DEFAULT_MANAGER_SETTINGS:
-                    if k in raw and raw[k] not in (None, ""):
+                    if k not in raw or raw[k] is None:
+                        continue
+                    if k in ("weights_dir", "engram_dir") and str(raw[k]).strip() == "":
+                        continue
+                    if k in ("minimize_to_tray", "auto_start_last_profile"):
+                        data[k] = bool(raw[k])
+                    elif k == "last_profile":
+                        data[k] = str(raw[k])
+                    else:
                         data[k] = raw[k]
         except Exception:
             pass
@@ -117,11 +131,38 @@ def load_manager_settings() -> dict:
 
 
 def save_manager_settings(data: dict) -> None:
-    clean = {
-        "weights_dir": str(data.get("weights_dir") or MODELS_DIR).strip(),
-        "engram_dir": str(data.get("engram_dir") or str(MODELS_DIR / "engram")).strip(),
-        "default_max_part_gb": float(data.get("default_max_part_gb") or 150.0),
-    }
+    existing: dict = {}
+    if SETTINGS_FILE.exists():
+        try:
+            loaded = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:
+            existing = {}
+    clean = dict(existing)
+    if "weights_dir" in data:
+        clean["weights_dir"] = str(data.get("weights_dir") or MODELS_DIR).strip()
+    else:
+        clean["weights_dir"] = str(existing.get("weights_dir") or MODELS_DIR).strip()
+    if "engram_dir" in data:
+        clean["engram_dir"] = str(data.get("engram_dir") or str(MODELS_DIR / "engram")).strip()
+    else:
+        clean["engram_dir"] = str(existing.get("engram_dir") or str(MODELS_DIR / "engram")).strip()
+    if "default_max_part_gb" in data:
+        clean["default_max_part_gb"] = float(data.get("default_max_part_gb") or 150.0)
+    else:
+        clean["default_max_part_gb"] = float(existing.get("default_max_part_gb") or 150.0)
+    clean["minimize_to_tray"] = bool(
+        data["minimize_to_tray"] if "minimize_to_tray" in data else existing.get("minimize_to_tray", False)
+    )
+    clean["auto_start_last_profile"] = bool(
+        data["auto_start_last_profile"]
+        if "auto_start_last_profile" in data
+        else existing.get("auto_start_last_profile", False)
+    )
+    clean["last_profile"] = str(
+        data["last_profile"] if "last_profile" in data else existing.get("last_profile", "")
+    )
     SETTINGS_FILE.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
 
 
@@ -1529,6 +1570,44 @@ def sync_model_catalog_from_github(timeout: int = 12) -> tuple[list[str], int, s
     return added, len(remote_list), stamp
 
 
+def probe_system_ram_gib() -> tuple[float, float, float]:
+    """Return (used_gib, total_gib, avail_gib) using Win32 GlobalMemoryStatusEx with fallback."""
+    if sys.platform == "win32":
+        try:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                total_gib = stat.ullTotalPhys / (1024 ** 3)
+                avail_gib = stat.ullAvailPhys / (1024 ** 3)
+                used_gib = max(0.0, total_gib - avail_gib)
+                return used_gib, total_gib, avail_gib
+        except Exception:
+            pass
+    try:
+        import psutil  # type: ignore
+
+        vm = psutil.virtual_memory()
+        total_gib = vm.total / (1024 ** 3)
+        avail_gib = vm.available / (1024 ** 3)
+        used_gib = max(0.0, total_gib - avail_gib)
+        return used_gib, total_gib, avail_gib
+    except Exception:
+        return 32.0, 128.0, 96.0
+
+
 def probe_hardware_memory() -> dict:
     """Probe actual GPU VRAM capacities, system RAM, and free disk space on APP_DIR."""
     gpus: dict[int, dict] = {}
@@ -1556,16 +1635,7 @@ def probe_hardware_memory() -> dict:
             1: {"name": "GPU 1", "total_gib": 12.0, "free_gib": 11.0},
         }
 
-    ram_total_gib = 128.0
-    ram_avail_gib = 96.0
-    try:
-        import psutil  # type: ignore
-
-        vm = psutil.virtual_memory()
-        ram_total_gib = vm.total / (1024 ** 3)
-        ram_avail_gib = vm.available / (1024 ** 3)
-    except Exception:
-        pass
+    _ram_used_gib, ram_total_gib, ram_avail_gib = probe_system_ram_gib()
 
     disk_free_gib = 0.0
     try:
@@ -1578,6 +1648,69 @@ def probe_hardware_memory() -> dict:
         "ram_total_gib": ram_total_gib,
         "ram_avail_gib": ram_avail_gib,
         "disk_free_gib": disk_free_gib,
+    }
+
+
+def _short_gpu_label(name: str) -> str:
+    short = name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "").strip()
+    return short or name
+
+
+def probe_live_hardware_stats() -> dict:
+    """Poll live GPU VRAM usage/temp/utilization via nvidia-smi and system RAM via GlobalMemoryStatusEx."""
+    gpu_list: list[dict] = []
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.used,memory.total,temperature.gpu,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=2.5,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+        for line in out.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 4:
+                continue
+            try:
+                idx = int(parts[0])
+                short_name = _short_gpu_label(parts[1])
+                used_mib = float(parts[2])
+                total_mib = float(parts[3])
+                temp_c: int | None = None
+                util_pct: int | None = None
+                if len(parts) >= 5 and parts[4] not in ("", "N/A", "[N/A]"):
+                    try:
+                        temp_c = int(float(parts[4]))
+                    except ValueError:
+                        temp_c = None
+                if len(parts) >= 6 and parts[5] not in ("", "N/A", "[N/A]"):
+                    try:
+                        util_pct = int(float(parts[5]))
+                    except ValueError:
+                        util_pct = None
+                gpu_list.append({
+                    "index": idx,
+                    "name": short_name,
+                    "used_gib": used_mib / 1024.0,
+                    "total_gib": total_mib / 1024.0,
+                    "pct": (used_mib / total_mib * 100.0) if total_mib > 0 else 0.0,
+                    "temp_c": temp_c,
+                    "util_pct": util_pct,
+                })
+            except ValueError:
+                continue
+    except Exception:
+        gpu_list = []
+
+    ram_used_gib, ram_total_gib, _ram_avail_gib = probe_system_ram_gib()
+    return {
+        "gpus": gpu_list,
+        "ram_used_gib": ram_used_gib,
+        "ram_total_gib": ram_total_gib,
+        "ram_pct": (ram_used_gib / ram_total_gib * 100.0) if ram_total_gib > 0 else 0.0,
     }
 
 
@@ -1877,9 +2010,247 @@ def make_btn(parent, text, cmd, bg_color=CARD_ALT, fg_color=FG, width=None, padx
     return btn
 
 
-def estimate_profile_speed(cfg_data: dict, hw: dict, mem: dict | None = None) -> dict:
-    """Estimate expected solo decode tok/s (and rough parallel total) for a profile on this hardware."""
+def _profile_speed_fingerprint(cfg_data: dict) -> str:
+    """Deterministic fingerprint of config fields that impact measured generation speed."""
+    m = (cfg_data.get("models") or [{}])[0]
+    e = cfg_data.get("engine") or {}
+    key_obj = {
+        "model": str(m.get("model") or ""),
+        "gpu": str(m.get("gpu") or "0"),
+        "gpu-mode": str(m.get("gpu-mode") or ""),
+        "max-context": int(m.get("max-context", e.get("max-context", 8192)) or 8192),
+        "kv": str(m.get("kv", e.get("kv", "int8")) or "int8"),
+        "drafter": str(m.get("drafter") or ""),
+        "spec": m.get("spec"),
+        "max-running": int(m.get("max-running", 1) or 1),
+        "route-prior": e.get("route-prior"),
+        "route-tail-skip": e.get("route-tail-skip"),
+        "resident-budget-gib": e.get("resident-budget-gib"),
+        "ram-reserve-mib": e.get("ram-reserve-mib"),
+        "vram-reserve-mib": e.get("vram-reserve-mib"),
+        "peer-reserve-mib": e.get("peer-reserve-mib"),
+        "kv-resident": m.get("kv-resident", e.get("kv-resident")),
+        "ple-io": m.get("ple-io", e.get("ple-io")),
+        "resident-experts": e.get("resident-experts"),
+    }
+    return json.dumps(key_obj, sort_keys=True, separators=(",", ":"))
+
+
+def load_speed_calibrations() -> dict:
+    """Load saved per-profile real-world speed measurements from speed_calibration.json."""
+    if not SPEED_CALIBRATION_FILE.exists():
+        return {}
+    try:
+        raw = json.loads(SPEED_CALIBRATION_FILE.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_speed_calibration(
+    cfg_name: str,
+    cfg_data: dict,
+    tg_tps: float,
+    pp_tps: float | None = None,
+    ttft_s: float | None = None,
+    model_id: str = "",
+) -> dict:
+    """Persist measured decode/prefill speed for cfg_name keyed by its config fingerprint."""
+    cal = load_speed_calibrations()
+    entry = {
+        "fingerprint": _profile_speed_fingerprint(cfg_data),
+        "tg_tps": round(float(tg_tps), 1),
+        "pp_tps": round(float(pp_tps), 1) if (pp_tps is not None and pp_tps > 0) else None,
+        "ttft_s": round(float(ttft_s), 2) if (ttft_s is not None and ttft_s >= 0) else None,
+        "model_id": str(model_id or ""),
+        "measured_at": time.strftime("%Y-%m-%d %H:%M"),
+    }
+    cal[cfg_name] = entry
+    try:
+        SPEED_CALIBRATION_FILE.write_text(json.dumps(cal, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+    return entry
+
+
+def _metrics_req_key(entry: dict) -> tuple | None:
+    """Return a hashable identity tuple for a /metrics request row, or None if missing."""
+    if not isinstance(entry, dict):
+        return None
+    rid = entry.get("id")
+    ts = entry.get("time") if entry.get("time") is not None else entry.get("ts")
+    path = entry.get("path")
+    if rid is None and ts is None and path is None:
+        return None
+    return (rid, ts, path)
+
+
+def _select_new_metrics_entry(
+    reqs_after: list,
+    before_keys: set,
+    before_ok: bool,
+    expected_path: str = "/v1/chat/completions",
+) -> dict | None:
+    """Return the newest /metrics entry only if it is genuinely new, matches expected_path, and succeeded."""
+    if not before_ok or not reqs_after:
+        return None
+    top = reqs_after[0]
+    if not isinstance(top, dict):
+        return None
+    key = _metrics_req_key(top)
+    if key is None or key in before_keys:
+        return None
+    path = top.get("path")
+    if path is not None and str(path) != expected_path:
+        return None
+    finish = str(top.get("finish") or "").lower()
+    if finish in ("error", "cancelled", "canceled", "timeout"):
+        return None
+    return top
+
+
+def _extract_metrics_speeds(entry: dict) -> tuple[float | None, float | None]:
+    """Extract (decode_tok_s, prompt_tok_s) from a Basalt /metrics request entry."""
+    eng_tg: float | None = None
+    raw_tg = entry.get("decode_tok_s")
+    if isinstance(raw_tg, (int, float)) and raw_tg > 0:
+        eng_tg = float(raw_tg)
+
+    eng_pp: float | None = None
+    raw_pp = entry.get("prompt_tok_s")
+    if isinstance(raw_pp, (int, float)) and raw_pp > 0:
+        eng_pp = float(raw_pp)
+    else:
+        p_tok = entry.get("prompt_tokens")
+        p_ms = entry.get("prompt_ms")
+        if isinstance(p_tok, (int, float)) and p_tok > 0 and isinstance(p_ms, (int, float)) and p_ms > 0:
+            eng_pp = float(p_tok) / (float(p_ms) / 1000.0)
+    return eng_tg, eng_pp
+
+
+def _parse_quick_test_sse(raw_lines, t_start: float, now_fn=time.perf_counter) -> dict:
+    """Parse OpenAI-compatible SSE chat completion stream, rejecting errors or empty/incomplete streams."""
+    event_type = ""
+    saw_done = False
+    finish_reason: str | None = None
+    t_first: float | None = None
+    out_chunks = 0
+    out_chars = 0
+    usage_comp_tokens: int | None = None
+    timings_decode: float | None = None
+    timings_prompt: float | None = None
+
+    for raw_line in raw_lines:
+        line = raw_line.decode("utf-8", errors="replace").strip() if isinstance(raw_line, (bytes, bytearray)) else str(raw_line).strip()
+        if not line:
+            event_type = ""
+            continue
+        if line.startswith("event:"):
+            event_type = line[6:].strip()
+            continue
+        if not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if data_str == "[DONE]":
+            saw_done = True
+            break
+        try:
+            chunk = json.loads(data_str)
+        except Exception:
+            if event_type.lower() == "error":
+                raise RuntimeError(f"Stream error: {data_str[:300]}")
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        err_obj = chunk.get("error")
+        if event_type.lower() == "error" or err_obj:
+            if isinstance(err_obj, dict):
+                msg = str(err_obj.get("message") or json.dumps(err_obj))
+            elif err_obj is not None:
+                msg = str(err_obj)
+            else:
+                msg = json.dumps(chunk)
+            raise RuntimeError(f"Stream error: {msg[:300]}")
+        usage = chunk.get("usage")
+        if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), (int, float)):
+            usage_comp_tokens = int(usage["completion_tokens"])
+        timings = chunk.get("timings")
+        if isinstance(timings, dict):
+            if isinstance(timings.get("predicted_per_second"), (int, float)):
+                timings_decode = float(timings["predicted_per_second"])
+            if isinstance(timings.get("prompt_per_second"), (int, float)):
+                timings_prompt = float(timings["prompt_per_second"])
+        choices = chunk.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            fr = choices[0].get("finish_reason")
+            if fr is not None:
+                finish_reason = str(fr)
+                if finish_reason.lower() == "error":
+                    raise RuntimeError("Generation finished with error.")
+            delta = choices[0].get("delta") or {}
+            if isinstance(delta, dict):
+                txt = str(delta.get("content") or "") + str(delta.get("reasoning_content") or "")
+                if txt:
+                    if t_first is None:
+                        t_first = now_fn()
+                    out_chunks += 1
+                    out_chars += len(txt)
+
+    t_end = now_fn()
+    has_output = (out_chunks > 0) or (usage_comp_tokens is not None and usage_comp_tokens > 0)
+    if not has_output:
+        raise RuntimeError("Quick Test received no generated output tokens.")
+    if not saw_done and (finish_reason or "").lower() not in ("stop", "length"):
+        raise RuntimeError("Quick Test stream ended before completion.")
+
+    total_s = max(0.01, t_end - t_start)
+    ttft_s = max(0.0, t_first - t_start) if t_first is not None else total_s
+    decode_s = max(0.01, t_end - t_first) if t_first is not None else total_s
+    est_tokens = usage_comp_tokens if (usage_comp_tokens and usage_comp_tokens > 0) else max(out_chunks, out_chars // 4)
+    tg_tps = timings_decode if (timings_decode and timings_decode > 0) else (est_tokens / decode_s)
+    return {
+        "ttft_s": ttft_s,
+        "tg_tps": tg_tps,
+        "pp_tps": timings_prompt,
+        "out_chunks": out_chunks,
+        "est_tokens": est_tokens,
+    }
+
+
+def estimate_profile_speed(
+    cfg_data: dict,
+    hw: dict,
+    mem: dict | None = None,
+    cfg_name: str | None = None,
+) -> dict:
+    """Return measured speed (if calibrated for this exact profile) or estimated solo decode tok/s."""
     mem = mem or estimate_profile_memory(cfg_data, hw)
+    if mem.get("status") == "error":
+        return {
+            "low_tps": 0.0,
+            "high_tps": 0.0,
+            "agg_tps": 0.0,
+            "calibrated": False,
+            "headline": "⚡ Est. N/A (does not fit memory)",
+        }
+
+    if cfg_name:
+        cal_entry = load_speed_calibrations().get(cfg_name)
+        if isinstance(cal_entry, dict):
+            fp = _profile_speed_fingerprint(cfg_data)
+            tg = float(cal_entry.get("tg_tps") or 0.0)
+            if cal_entry.get("fingerprint") == fp and tg > 0:
+                pp = cal_entry.get("pp_tps")
+                pp_part = f" (pp {float(pp):.0f} t/s)" if isinstance(pp, (int, float)) and pp > 0 else ""
+                return {
+                    "low_tps": round(tg, 1),
+                    "high_tps": round(tg, 1),
+                    "agg_tps": round(tg, 1),
+                    "calibrated": True,
+                    "measured_at": str(cal_entry.get("measured_at") or ""),
+                    "headline": f"✓ Measured {tg:.1f} tok/s{pp_part}",
+                }
+
     m = (cfg_data.get("models") or [{}])[0]
     e = cfg_data.get("engine") or {}
     model_str = str(m.get("model") or "").lower()
@@ -1900,8 +2271,6 @@ def estimate_profile_speed(cfg_data: dict, hw: dict, mem: dict | None = None) ->
     tail_skip = int(e.get("route-tail-skip", 0) or 0)
     size_gib = float(meta.get("size_gib") or 32.0)
     vram_pct = float(mem.get("vram_expert_pct", 100.0))
-    if mem.get("status") == "error":
-        return {"low_tps": 0.0, "high_tps": 0.0, "agg_tps": 0.0, "headline": "⚡ Est. N/A (does not fit memory)"}
 
     # Anchored to measured dual-GPU / DDR4-3200 workstation runs
     if "deepseek" in name_key:
@@ -1981,8 +2350,397 @@ def estimate_profile_speed(cfg_data: dict, hw: dict, mem: dict | None = None) ->
         "low_tps": round(low, 1),
         "high_tps": round(high, 1),
         "agg_tps": round(agg, 1),
+        "calibrated": False,
         "headline": headline,
     }
+
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class _NOTIFYICONDATAW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("hWnd", wintypes.HWND),
+            ("uID", wintypes.UINT),
+            ("uFlags", wintypes.UINT),
+            ("uCallbackMessage", wintypes.UINT),
+            ("hIcon", wintypes.HICON),
+            ("szTip", wintypes.WCHAR * 128),
+            ("dwState", wintypes.DWORD),
+            ("dwStateMask", wintypes.DWORD),
+            ("szInfo", wintypes.WCHAR * 256),
+            ("uVersion", wintypes.UINT),
+            ("szInfoTitle", wintypes.WCHAR * 64),
+            ("dwInfoFlags", wintypes.DWORD),
+            ("guidItem", _GUID),
+            ("hBalloonIcon", wintypes.HICON),
+        ]
+
+    _WNDPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t,
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    )
+
+    class _WNDCLASSW(ctypes.Structure):
+        _fields_ = [
+            ("style", wintypes.UINT),
+            ("lpfnWndProc", _WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE),
+            ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HANDLE),
+            ("hbrBackground", wintypes.HBRUSH),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+        ]
+
+
+class Win32TrayIcon:
+    """Pure-stdlib Windows system tray icon via ctypes (zero third-party dependencies)."""
+
+    _WM_NULL = 0x0000
+    _WM_DESTROY = 0x0002
+    _WM_CLOSE = 0x0010
+    _WM_USER = 0x0400
+    _WM_TRAY = _WM_USER + 20
+    _WM_LBUTTONDBLCLK = 0x0203
+    _WM_RBUTTONUP = 0x0205
+    _NIM_ADD = 0x00000000
+    _NIM_MODIFY = 0x00000001
+    _NIM_DELETE = 0x00000002
+    _NIF_MESSAGE = 0x00000001
+    _NIF_ICON = 0x00000002
+    _NIF_TIP = 0x00000004
+    _MF_STRING = 0x00000000
+    _MF_SEPARATOR = 0x00000800
+    _TPM_RIGHTBUTTON = 0x0002
+    _TPM_NONOTIFY = 0x0080
+    _TPM_RETURNCMD = 0x0100
+    _IDI_APPLICATION = 32512
+
+    _ID_SHOW = 1001
+    _ID_START = 1002
+    _ID_STOP = 1003
+    _ID_RESTART = 1004
+    _ID_SLEEP_WAKE = 1005
+    _ID_WEBUI = 1006
+    _ID_QUIT = 1007
+
+    def __init__(
+        self,
+        tooltip: str,
+        dispatch_cb,
+        on_show,
+        on_start,
+        on_stop,
+        on_restart,
+        on_sleep_wake,
+        on_webui,
+        on_quit,
+        is_asleep_cb,
+    ) -> None:
+        self._tooltip = tooltip[:127]
+        self._dispatch_cb = dispatch_cb
+        self._on_show = on_show
+        self._on_start = on_start
+        self._on_stop = on_stop
+        self._on_restart = on_restart
+        self._on_sleep_wake = on_sleep_wake
+        self._on_webui = on_webui
+        self._on_quit = on_quit
+        self._is_asleep_cb = is_asleep_cb
+
+        self._thread: threading.Thread | None = None
+        self._hwnd = None
+        self._hicon = None
+        self._running = False
+        self._ready = threading.Event()
+        self._wndproc_ref = None
+        self._lock = threading.Lock()
+        self._class_name = f"BasaltManagerTray_{id(self)}"
+        self._added = False
+
+        if sys.platform == "win32":
+            self._user32 = ctypes.windll.user32
+            self._shell32 = ctypes.windll.shell32
+            self._kernel32 = ctypes.windll.kernel32
+            self._configure_api()
+
+    def _configure_api(self) -> None:
+        u = self._user32
+        s = self._shell32
+        k = self._kernel32
+
+        k.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        k.GetModuleHandleW.restype = wintypes.HMODULE
+
+        u.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u.DefWindowProcW.restype = ctypes.c_ssize_t
+
+        u.RegisterClassW.argtypes = [ctypes.POINTER(_WNDCLASSW)]
+        u.RegisterClassW.restype = wintypes.ATOM
+
+        u.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+        u.UnregisterClassW.restype = wintypes.BOOL
+
+        u.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+        ]
+        u.CreateWindowExW.restype = wintypes.HWND
+
+        u.DestroyWindow.argtypes = [wintypes.HWND]
+        u.DestroyWindow.restype = wintypes.BOOL
+
+        u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u.PostMessageW.restype = wintypes.BOOL
+
+        u.PostQuitMessage.argtypes = [ctypes.c_int]
+        u.PostQuitMessage.restype = None
+
+        u.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+        u.GetMessageW.restype = wintypes.BOOL
+
+        u.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u.TranslateMessage.restype = wintypes.BOOL
+
+        u.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u.DispatchMessageW.restype = ctypes.c_ssize_t
+
+        u.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+        u.LoadIconW.restype = wintypes.HICON
+
+        u.CreatePopupMenu.argtypes = []
+        u.CreatePopupMenu.restype = wintypes.HMENU
+
+        u.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+        u.AppendMenuW.restype = wintypes.BOOL
+
+        u.TrackPopupMenu.argtypes = [
+            wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, wintypes.HWND, ctypes.c_void_p,
+        ]
+        u.TrackPopupMenu.restype = wintypes.UINT
+
+        u.DestroyMenu.argtypes = [wintypes.HMENU]
+        u.DestroyMenu.restype = wintypes.BOOL
+
+        u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u.SetForegroundWindow.restype = wintypes.BOOL
+
+        u.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        u.GetCursorPos.restype = wintypes.BOOL
+
+        s.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+        s.Shell_NotifyIconW.restype = wintypes.BOOL
+
+        s.ExtractIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT]
+        s.ExtractIconW.restype = wintypes.HICON
+
+    def _make_nid(self, hwnd, hicon, tip: str) -> "_NOTIFYICONDATAW":
+        nid = _NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+        nid.hWnd = hwnd
+        nid.uID = 1
+        nid.uFlags = self._NIF_MESSAGE | self._NIF_ICON | self._NIF_TIP
+        nid.uCallbackMessage = self._WM_TRAY
+        nid.hIcon = hicon
+        nid.szTip = (tip or APP_NAME)[:127]
+        return nid
+
+    def start(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        with self._lock:
+            if self._running:
+                return True
+            self._running = True
+            self._ready.clear()
+            self._thread = threading.Thread(target=self._run_loop, name="BasaltTray", daemon=True)
+            self._thread.start()
+        self._ready.wait(timeout=3.0)
+        return self._added
+
+    def update_tooltip(self, text: str) -> None:
+        self._tooltip = (text or APP_NAME)[:127]
+        if sys.platform != "win32" or not self._running or not self._hwnd or not self._added:
+            return
+        try:
+            nid = _NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+            nid.hWnd = self._hwnd
+            nid.uID = 1
+            nid.uFlags = self._NIF_TIP
+            nid.szTip = self._tooltip
+            self._shell32.Shell_NotifyIconW(self._NIM_MODIFY, ctypes.byref(nid))
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        if sys.platform != "win32":
+            return
+        with self._lock:
+            if not self._running:
+                return
+            self._running = False
+            hwnd = self._hwnd
+            hicon = self._hicon
+        if hwnd:
+            try:
+                if self._added:
+                    nid = self._make_nid(hwnd, hicon, "")
+                    self._shell32.Shell_NotifyIconW(self._NIM_DELETE, ctypes.byref(nid))
+                    self._added = False
+            except Exception:
+                pass
+            try:
+                self._user32.PostMessageW(hwnd, self._WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+        t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.5)
+        self._hwnd = None
+
+    def _show_context_menu(self, hwnd) -> None:
+        menu = self._user32.CreatePopupMenu()
+        if not menu:
+            return
+        try:
+            asleep = False
+            try:
+                asleep = bool(self._is_asleep_cb())
+            except Exception:
+                asleep = False
+            self._user32.AppendMenuW(menu, self._MF_STRING, self._ID_SHOW, "Show Basalt Manager")
+            self._user32.AppendMenuW(menu, self._MF_SEPARATOR, 0, None)
+            self._user32.AppendMenuW(menu, self._MF_STRING, self._ID_START, "Start Server")
+            self._user32.AppendMenuW(menu, self._MF_STRING, self._ID_STOP, "Stop Server")
+            self._user32.AppendMenuW(menu, self._MF_STRING, self._ID_RESTART, "Restart Server")
+            self._user32.AppendMenuW(
+                menu,
+                self._MF_STRING,
+                self._ID_SLEEP_WAKE,
+                "Wake Model" if asleep else "Sleep Model",
+            )
+            self._user32.AppendMenuW(menu, self._MF_STRING, self._ID_WEBUI, "Open Web UI")
+            self._user32.AppendMenuW(menu, self._MF_SEPARATOR, 0, None)
+            self._user32.AppendMenuW(menu, self._MF_STRING, self._ID_QUIT, "Quit Basalt Manager")
+
+            pt = wintypes.POINT()
+            self._user32.GetCursorPos(ctypes.byref(pt))
+            self._user32.SetForegroundWindow(hwnd)
+            cmd_id = self._user32.TrackPopupMenu(
+                menu,
+                self._TPM_RIGHTBUTTON | self._TPM_NONOTIFY | self._TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                None,
+            )
+            self._user32.PostMessageW(hwnd, self._WM_NULL, 0, 0)
+            actions = {
+                self._ID_SHOW: self._on_show,
+                self._ID_START: self._on_start,
+                self._ID_STOP: self._on_stop,
+                self._ID_RESTART: self._on_restart,
+                self._ID_SLEEP_WAKE: self._on_sleep_wake,
+                self._ID_WEBUI: self._on_webui,
+                self._ID_QUIT: self._on_quit,
+            }
+            cb = actions.get(int(cmd_id))
+            if cb is not None:
+                self._dispatch_cb(cb)
+        finally:
+            self._user32.DestroyMenu(menu)
+
+    def _run_loop(self) -> None:
+        hinst = self._kernel32.GetModuleHandleW(None)
+
+        def _wndproc(hwnd, msg, wparam, lparam):
+            if msg == self._WM_TRAY:
+                ev = lparam & 0xFFFF
+                if ev == self._WM_LBUTTONDBLCLK:
+                    self._dispatch_cb(self._on_show)
+                    return 0
+                if ev == self._WM_RBUTTONUP:
+                    self._show_context_menu(hwnd)
+                    return 0
+            elif msg == self._WM_CLOSE:
+                self._user32.DestroyWindow(hwnd)
+                return 0
+            elif msg == self._WM_DESTROY:
+                self._user32.PostQuitMessage(0)
+                return 0
+            return self._user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        self._wndproc_ref = _WNDPROC(_wndproc)
+        wc = _WNDCLASSW()
+        wc.lpfnWndProc = self._wndproc_ref
+        wc.hInstance = hinst
+        wc.lpszClassName = self._class_name
+        atom = self._user32.RegisterClassW(ctypes.byref(wc))
+        if not atom:
+            self._running = False
+            self._ready.set()
+            return
+
+        hwnd = self._user32.CreateWindowExW(
+            0, self._class_name, "BasaltManagerTray", 0,
+            0, 0, 0, 0, None, None, hinst, None,
+        )
+        if not hwnd:
+            self._user32.UnregisterClassW(self._class_name, hinst)
+            self._running = False
+            self._ready.set()
+            return
+        self._hwnd = hwnd
+
+        hicon = None
+        if getattr(sys, "frozen", False):
+            try:
+                ico = self._shell32.ExtractIconW(hinst, sys.executable, 0)
+                if ico and int(ico) > 1:
+                    hicon = ico
+            except Exception:
+                hicon = None
+        if not hicon:
+            hicon = self._user32.LoadIconW(None, ctypes.cast(self._IDI_APPLICATION, wintypes.LPCWSTR))
+        self._hicon = hicon
+
+        nid = self._make_nid(hwnd, hicon, self._tooltip)
+        self._added = bool(self._shell32.Shell_NotifyIconW(self._NIM_ADD, ctypes.byref(nid)))
+        self._ready.set()
+
+        msg = wintypes.MSG()
+        while self._user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            self._user32.TranslateMessage(ctypes.byref(msg))
+            self._user32.DispatchMessageW(ctypes.byref(msg))
+
+        if self._added:
+            try:
+                nid = self._make_nid(hwnd, hicon, "")
+                self._shell32.Shell_NotifyIconW(self._NIM_DELETE, ctypes.byref(nid))
+            except Exception:
+                pass
+            self._added = False
+        self._user32.UnregisterClassW(self._class_name, hinst)
+        self._running = False
 
 
 class ModelDownloaderDialog(tk.Toplevel):
@@ -4356,7 +5114,7 @@ class ProfileEditorDialog(tk.Toplevel):
         # Full automatic VRAM / RAM / disk memory fit calculation + expected speed
         cfg_built = self._build_config_dict()
         mem = estimate_profile_memory(cfg_built, self.app.hw_mem)
-        spd = estimate_profile_speed(cfg_built, self.app.hw_mem, mem)
+        spd = estimate_profile_speed(cfg_built, self.app.hw_mem, mem, cfg_name=self.cfg_path.name)
         self.last_mem_report = mem
         self.mem_fit_var.set(f"{mem['headline']}   |   {spd['headline']}")
         fit_color = RED if mem["status"] == "error" else (AMBER if mem["status"] == "warn" else GREEN)
@@ -4598,30 +5356,52 @@ class BasaltManagerApp:
         self.hw_mem = probe_hardware_memory()
         refresh_dynamic_gpu_options(self.hw_mem)
         self.root.title(f"{APP_NAME} v{APP_VERSION}")
-        self.root.geometry("920x700")
-        self.root.minsize(820, 600)
+        self.root.geometry("960x770")
+        self.root.minsize(860, 660)
         self.root.configure(bg=BG)
 
         self.proc: subprocess.Popen[str] | None = None
         self.dl_proc: subprocess.Popen[str] | None = None
         self.log_queue: queue.Queue[str] = queue.Queue()
         self.stopping = False
+        self.is_asleep = False
+        self.in_tray = False
+        self.tray_icon: Win32TrayIcon | None = None
+        self.quick_test_running = False
+        self.last_badge_text = "STOPPED"
+        self.hw_bar_rows: dict[str, dict] = {}
+        self.hw_poll_inflight = False
         self.lan_ip = get_lan_ip()
         self.profiles: list[tuple[str, Path]] = []
         self.running_port = 8091
         self.running_lan = False
+        self.running_cfg_name: str | None = None
+        self.running_cfg_data: dict | None = None
+
+        mgr_cfg = load_manager_settings()
+        self.minimize_to_tray_var = tk.BooleanVar(value=bool(mgr_cfg.get("minimize_to_tray", False)))
+        self.auto_start_var = tk.BooleanVar(value=bool(mgr_cfg.get("auto_start_last_profile", False)))
+        saved_last_profile = str(mgr_cfg.get("last_profile") or "")
 
         self._setup_styles()
         load_cached_model_catalog()
         self._load_profiles()
         self._build_ui()
+        if saved_last_profile:
+            for label, p in self.profiles:
+                if p.name == saved_last_profile:
+                    self.profile_var.set(label)
+                    break
         self._refresh_profile_summary()
         self._update_endpoint_display()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(150, self._drain_logs)
         self.root.after(400, self._poll_metrics_tick)
+        self.root.after(800, self._poll_hw_tick)
         self.root.after(2000, self._auto_sync_model_catalog_bg)
+        if self.auto_start_var.get() and BASALT_EXE.exists() and self._selected_config_path() is not None:
+            self.root.after(1200, self._auto_start_on_launch)
 
     def _auto_sync_model_catalog_bg(self) -> None:
         def _worker() -> None:
@@ -4727,6 +5507,8 @@ class BasaltManagerApp:
         self._make_btn(hdr, "⬆ Update Basalt", self._open_updater, bg_color="#6d28d9").pack(side=tk.RIGHT, padx=(0, 8))
         self._make_btn(hdr, "✂ Split & Storage", self._open_split_storage, bg_color="#0f766e").pack(side=tk.RIGHT, padx=(0, 8))
         self._make_btn(hdr, "⬇ Models", self._open_model_downloader, bg_color="#0369a1").pack(side=tk.RIGHT, padx=(0, 8))
+        if sys.platform == "win32":
+            self._make_btn(hdr, "🗕 Tray", self._hide_to_tray, bg_color=BORDER).pack(side=tk.RIGHT, padx=(0, 8))
 
         # First-run setup banner (shown only when bin\basalt.exe is missing)
         self.setup_banner = tk.Frame(main, bg="#1e1b2e", padx=14, pady=9, highlightbackground=AMBER, highlightthickness=1)
@@ -4808,6 +5590,15 @@ class BasaltManagerApp:
         self.restart_btn.pack(side=tk.LEFT, padx=(0, 6))
         self._make_btn(ctrl_row, "Web UI", self._open_webui, bg_color=BORDER).pack(side=tk.RIGHT)
 
+        ctrl_row2 = tk.Frame(p_card, bg=CARD)
+        ctrl_row2.pack(fill=tk.X, pady=(6, 0))
+        self.quick_test_btn = self._make_btn(ctrl_row2, "⚡ Quick Test", self._run_quick_test, bg_color="#0f766e")
+        self.quick_test_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.sleep_btn = self._make_btn(ctrl_row2, "🌙 Sleep", self._toggle_sleep_wake, bg_color="#334155")
+        self.sleep_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.vram_btn = self._make_btn(ctrl_row2, "🎛 Live VRAM", self._adjust_live_vram, bg_color="#334155")
+        self.vram_btn.pack(side=tk.LEFT)
+
         # Network Card
         n_card = tk.Frame(top, bg=CARD, padx=14, pady=12, highlightbackground=BORDER, highlightthickness=1)
         n_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
@@ -4857,6 +5648,23 @@ class BasaltManagerApp:
         self._make_btn(fw_row, "Copy API Base (/v1)", self._copy_endpoint, bg_color=BORDER).pack(side=tk.LEFT, padx=(0, 6))
         self._make_btn(fw_row, "🛡 Open Firewall Port (LAN)", self._open_firewall_port, bg_color="#1d4ed8").pack(side=tk.RIGHT)
 
+        opt_row = tk.Frame(n_card, bg=CARD)
+        opt_row.pack(fill=tk.X, pady=(8, 0))
+        ttk.Checkbutton(
+            opt_row,
+            text="Minimize to tray on close",
+            variable=self.minimize_to_tray_var,
+            style="Dark.TCheckbutton",
+            command=self._save_behavior_settings,
+        ).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Checkbutton(
+            opt_row,
+            text="Auto-start last profile",
+            variable=self.auto_start_var,
+            style="Dark.TCheckbutton",
+            command=self._save_behavior_settings,
+        ).pack(side=tk.LEFT)
+
         # Live Metrics Card
         m_card = tk.Frame(main, bg=CARD, padx=14, pady=10, highlightbackground=BORDER, highlightthickness=1)
         m_card.pack(fill=tk.X, pady=(0, 10))
@@ -4881,6 +5689,11 @@ class BasaltManagerApp:
             v = tk.StringVar(value="—")
             self.metric_vars[k] = v
             ttk.Label(box, textvariable=v, style="MetricVal.TLabel").pack(anchor="w", pady=(2, 0))
+
+        # Live hardware bars (per-GPU VRAM + temp and System RAM)
+        self.hw_frame = tk.Frame(m_card, bg=CARD)
+        self.hw_frame.pack(fill=tk.X, pady=(9, 0))
+        self._init_hw_bars()
 
         # Log Card
         l_card = tk.Frame(main, bg=CARD, padx=14, pady=10, highlightbackground=BORDER, highlightthickness=1)
@@ -5026,7 +5839,7 @@ class BasaltManagerApp:
                 f"Drafter: {drafter} | Slots: {slots} | Vision: {vis} | CPU: {workers}"
             )
             mem = estimate_profile_memory(data, self.hw_mem)
-            spd = estimate_profile_speed(data, self.hw_mem, mem)
+            spd = estimate_profile_speed(data, self.hw_mem, mem, cfg_name=cfg_path.name)
             fit_color = RED if mem["status"] == "error" else (AMBER if mem["status"] == "warn" else GREEN)
             self.profile_mem_lbl.configure(fg=fit_color)
             self.profile_mem_var.set(f"{mem['headline']}   |   {spd['headline']}")
@@ -5209,8 +6022,11 @@ class BasaltManagerApp:
             return
 
         # Check if configured model pack exists and fits memory before launching
+        launched_data: dict | None = None
         try:
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                launched_data = copy.deepcopy(data)
             model_rel = str(data.get("models", [{}])[0].get("model", ""))
             if model_rel and not (APP_DIR / model_rel).exists():
                 meta = find_catalog_entry(model_rel)
@@ -5281,6 +6097,10 @@ class BasaltManagerApp:
 
         self.running_port = port
         self.running_lan = lan
+        try:
+            save_manager_settings({"last_profile": cfg_path.name})
+        except Exception:
+            pass
 
         # Single-GPU isolation on Windows WDDM: when targeting GPU 0 alone, hiding GPU 1 via
         # CUDA_VISIBLE_DEVICES=0 prevents vmm::alloc_host() from mapping host RAM onto both GPUs,
@@ -5319,6 +6139,8 @@ class BasaltManagerApp:
             messagebox.showerror("Start Error", str(exc))
             return
 
+        self.running_cfg_name = cfg_path.name
+        self.running_cfg_data = launched_data
         self._set_badge("STARTING...", AMBER)
         threading.Thread(target=self._read_proc_output, args=(self.proc,), daemon=True).start()
 
@@ -5345,6 +6167,8 @@ class BasaltManagerApp:
         except Exception as exc:
             self._append_log(f"Stop error: {exc}\n")
         self.proc = None
+        self.running_cfg_name = None
+        self.running_cfg_data = None
         self._set_badge("STOPPED", MUTED)
 
     def _restart_server(self) -> None:
@@ -5379,7 +6203,505 @@ class BasaltManagerApp:
         self.root.after(150, self._drain_logs)
 
     def _set_badge(self, text: str, color: str) -> None:
+        self.last_badge_text = text
         self.status_badge.configure(text=f"● {text}", fg=color)
+        if self.tray_icon is not None:
+            prof = self.profile_var.get()
+            tip = f"{APP_NAME} · {text}"
+            if prof:
+                tip = f"{APP_NAME} · {text} — {prof}"
+            self.tray_icon.update_tooltip(tip)
+
+    def _save_behavior_settings(self) -> None:
+        try:
+            save_manager_settings({
+                "minimize_to_tray": bool(self.minimize_to_tray_var.get()),
+                "auto_start_last_profile": bool(self.auto_start_var.get()),
+            })
+        except Exception as exc:
+            self._append_log(f"[settings] Could not save settings: {exc}\n")
+
+    def _auto_start_on_launch(self) -> None:
+        if self.stopping:
+            return
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        cfg_path = self._selected_config_path()
+        if not cfg_path or not cfg_path.exists():
+            return
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            model_rel = str((data.get("models") or [{}])[0].get("model") or "")
+            if model_rel and not (APP_DIR / model_rel).exists():
+                self._append_log(
+                    f"[auto-start] Skipped: model pack not found for {cfg_path.name} ({model_rel}).\n"
+                )
+                return
+        except Exception:
+            return
+        self._append_log(f"[auto-start] Launching last profile: {cfg_path.name}\n")
+        self._start_server()
+
+    def _init_hw_bars(self) -> None:
+        for w in self.hw_frame.winfo_children():
+            w.destroy()
+        self.hw_bar_rows.clear()
+        gpus = self.hw_mem.get("gpus") or {}
+        for idx in sorted(gpus.keys()):
+            ginfo = gpus[idx]
+            label = f"GPU {idx} · {_short_gpu_label(str(ginfo.get('name', f'GPU {idx}')))}"
+            self._add_hw_bar_row(f"gpu:{idx}", label)
+        self._add_hw_bar_row("ram", "System RAM")
+
+    def _add_hw_bar_row(self, key: str, label: str) -> None:
+        row = tk.Frame(self.hw_frame, bg=CARD)
+        row.pack(fill=tk.X, pady=2)
+        lbl = tk.Label(
+            row,
+            text=label,
+            bg=CARD,
+            fg=MUTED,
+            font=("Consolas", 8),
+            width=26,
+            anchor="w",
+        )
+        lbl.pack(side=tk.LEFT, padx=(0, 8))
+
+        canvas = tk.Canvas(
+            row,
+            bg="#0b1120",
+            height=12,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+        )
+        canvas.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+        rect_id = canvas.create_rectangle(0, 0, 0, 12, fill=GREEN, width=0)
+
+        val_var = tk.StringVar(value="—")
+        val_lbl = tk.Label(
+            row,
+            textvariable=val_var,
+            bg=CARD,
+            fg=FG,
+            font=("Consolas", 8),
+            width=30,
+            anchor="e",
+        )
+        val_lbl.pack(side=tk.RIGHT)
+
+        row_state = {
+            "lbl": lbl,
+            "canvas": canvas,
+            "rect": rect_id,
+            "val_var": val_var,
+            "pct": 0.0,
+            "color": GREEN,
+        }
+        canvas.bind("<Configure>", lambda _e, s=row_state: self._redraw_hw_bar(s))
+        self.hw_bar_rows[key] = row_state
+
+    def _redraw_hw_bar(self, row_state: dict) -> None:
+        c = row_state["canvas"]
+        w = max(1, int(c.winfo_width()))
+        h = max(1, int(c.winfo_height()))
+        pct = max(0.0, min(100.0, float(row_state["pct"])))
+        fill_w = int(round(w * pct / 100.0)) if pct > 0 else 0
+        c.coords(row_state["rect"], 0, 0, fill_w, h)
+        c.itemconfigure(row_state["rect"], fill=row_state["color"])
+
+    def _bar_color_for_pct(self, pct: float) -> str:
+        if pct >= 90.0:
+            return RED
+        if pct >= 75.0:
+            return AMBER
+        return GREEN
+
+    def _poll_hw_tick(self) -> None:
+        if self.stopping:
+            return
+        if not self.in_tray and not self.hw_poll_inflight:
+            self.hw_poll_inflight = True
+
+            def _worker() -> None:
+                try:
+                    stats = probe_live_hardware_stats()
+                    self.root.after(0, lambda s=stats: self._apply_hw_stats(s))
+                finally:
+                    self.hw_poll_inflight = False
+
+            threading.Thread(target=_worker, daemon=True).start()
+        self.root.after(2500, self._poll_hw_tick)
+
+    def _apply_hw_stats(self, stats: dict) -> None:
+        if self.stopping:
+            return
+        for g in stats.get("gpus") or []:
+            key = f"gpu:{g['index']}"
+            if key not in self.hw_bar_rows:
+                self._add_hw_bar_row(key, f"GPU {g['index']} · {g['name']}")
+            rs = self.hw_bar_rows[key]
+            pct = float(g.get("pct") or 0.0)
+            rs["pct"] = pct
+            rs["color"] = self._bar_color_for_pct(pct)
+            temp_c = g.get("temp_c")
+            temp_part = f" · {temp_c}°C" if temp_c is not None else ""
+            rs["val_var"].set(f"{g['used_gib']:.1f} / {g['total_gib']:.1f} GiB ({pct:.0f}%){temp_part}")
+            self._redraw_hw_bar(rs)
+
+        if "ram" in self.hw_bar_rows:
+            rs = self.hw_bar_rows["ram"]
+            ram_pct = float(stats.get("ram_pct") or 0.0)
+            rs["pct"] = ram_pct
+            rs["color"] = self._bar_color_for_pct(ram_pct)
+            rs["val_var"].set(
+                f"{stats['ram_used_gib']:.1f} / {stats['ram_total_gib']:.1f} GiB ({ram_pct:.0f}%)"
+            )
+            self._redraw_hw_bar(rs)
+
+    def _active_port(self) -> int:
+        return self.running_port if (self.proc is not None and self.proc.poll() is None) else self._safe_port()
+
+    def _basalt_http_json(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        timeout: float = 15.0,
+    ) -> tuple[int, dict]:
+        port = self._active_port()
+        url = f"http://127.0.0.1:{port}{path}"
+        headers = {"Accept": "application/json"}
+        data_bytes: bytes | None = None
+        if payload is not None:
+            data_bytes = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        key = self.key_var.get().strip()
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                parsed = json.loads(raw) if raw.strip() else {}
+                return int(resp.status), parsed if isinstance(parsed, dict) else {"data": parsed}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace") if exc.fp is not None else ""
+            try:
+                parsed = json.loads(raw) if raw.strip() else {}
+            except Exception:
+                parsed = {"message": raw.strip() or str(exc)}
+            return int(exc.code), parsed if isinstance(parsed, dict) else {"message": str(parsed)}
+
+    def _update_sleep_btn(self) -> None:
+        if hasattr(self, "sleep_btn"):
+            self.sleep_btn.configure(
+                text="☀ Wake" if self.is_asleep else "🌙 Sleep",
+                bg="#b45309" if self.is_asleep else "#334155",
+            )
+
+    def _toggle_sleep_wake(self) -> None:
+        action = "wake" if self.is_asleep else "sleep"
+        self.sleep_btn.configure(state=tk.DISABLED)
+        self._append_log(f">>> Sending POST /{action} to Basalt...\n")
+
+        def _worker() -> None:
+            try:
+                code, body = self._basalt_http_json("POST", f"/{action}", payload={}, timeout=30.0)
+                self.root.after(0, lambda c=code, b=body, a=action: self._on_sleep_wake_done(a, c, b))
+            except Exception as exc:
+                self.root.after(0, lambda e=exc, a=action: self._on_sleep_wake_error(a, str(e)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_sleep_wake_done(self, action: str, code: int, body: dict) -> None:
+        self.sleep_btn.configure(state=tk.NORMAL)
+        status = str(body.get("status") or "")
+        if code == 200 and status == "asleep":
+            self.is_asleep = True
+            self._update_sleep_btn()
+            self._set_badge("SLEEPING", AMBER)
+            self._append_log("[server] Model put to sleep (VRAM parked in RAM).\n")
+        elif code == 200 and status == "awake":
+            self.is_asleep = False
+            self._update_sleep_btn()
+            self._set_badge("READY", ACCENT if (self.proc is not None and self.proc.poll() is None) else GREEN)
+            self._append_log("[server] Model woken up and ready.\n")
+        else:
+            err_msg = (
+                body.get("reason")
+                or (body.get("error") or {}).get("message")
+                or body.get("message")
+                or json.dumps(body)
+            )
+            self._append_log(f"[server] /{action} returned HTTP {code}: {err_msg}\n")
+            messagebox.showwarning(
+                "Sleep / Wake",
+                f"Basalt /{action} returned HTTP {code}:\n\n{err_msg}",
+                parent=self.root,
+            )
+
+    def _on_sleep_wake_error(self, action: str, err: str) -> None:
+        self.sleep_btn.configure(state=tk.NORMAL)
+        self._append_log(f"[server] /{action} failed: {err}\n")
+        messagebox.showwarning(
+            "Sleep / Wake",
+            f"Could not reach Basalt server for /{action}:\n\n{err}",
+            parent=self.root,
+        )
+
+    def _adjust_live_vram(self) -> None:
+        raw = simpledialog.askstring(
+            "Live VRAM Reserve",
+            "Enter target VRAM reserve in MiB (e.g. 900, 4096).\n"
+            "Leave blank or enter 'reset' to restore the starting reserve.\n\n"
+            "Note: Requires the model to be running with --vram-elastic.",
+            parent=self.root,
+        )
+        if raw is None:
+            return
+        txt = raw.strip().lower()
+        if txt in ("", "reset", "default", "null"):
+            val: int | None = None
+        else:
+            try:
+                val = int(txt)
+                if val < 0:
+                    raise ValueError("negative")
+            except ValueError:
+                messagebox.showerror("Invalid Value", "Enter a whole number of MiB (0 or more), or leave blank to reset.", parent=self.root)
+                return
+
+        self._append_log(f">>> Sending POST /v1/vram reserve_mib={val}...\n")
+
+        def _worker() -> None:
+            try:
+                code, body = self._basalt_http_json("POST", "/v1/vram", payload={"reserve_mib": val}, timeout=20.0)
+                self.root.after(0, lambda c=code, b=body: self._on_live_vram_done(c, b))
+            except Exception as exc:
+                self.root.after(0, lambda e=exc: self._on_live_vram_error(str(e)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_live_vram_done(self, code: int, body: dict) -> None:
+        pretty = json.dumps(body)
+        self._append_log(f"[vram] HTTP {code}: {pretty}\n")
+        if code in (200, 202):
+            messagebox.showinfo("Live VRAM Reserve", f"Updated (HTTP {code}):\n\n{pretty}", parent=self.root)
+        else:
+            err_msg = (body.get("error") or {}).get("message") or body.get("message") or pretty
+            messagebox.showwarning("Live VRAM Reserve", f"HTTP {code}:\n\n{err_msg}", parent=self.root)
+
+    def _on_live_vram_error(self, err: str) -> None:
+        self._append_log(f"[vram] Request failed: {err}\n")
+        messagebox.showwarning("Live VRAM Reserve", f"Could not reach Basalt server:\n\n{err}", parent=self.root)
+
+    def _run_quick_test(self) -> None:
+        if self.quick_test_running:
+            return
+        self.quick_test_running = True
+        self.quick_test_btn.configure(state=tk.DISABLED, text="Testing...")
+        managed_running = self.proc is not None and self.proc.poll() is None
+        if managed_running and self.running_cfg_name and isinstance(self.running_cfg_data, dict):
+            cfg_name: str | None = self.running_cfg_name
+            cfg_data: dict | None = copy.deepcopy(self.running_cfg_data)
+        else:
+            cfg_name = None
+            cfg_data = None
+        port = self._active_port()
+        key = self.key_var.get().strip()
+        self._append_log(f"\n>>> Running Quick Test & Speed Calibration against http://127.0.0.1:{port} ...\n")
+
+        def _worker() -> None:
+            try:
+                headers = {"Accept": "application/json"}
+                if key:
+                    headers["Authorization"] = f"Bearer {key}"
+
+                # 1. Verify /v1/models and auth
+                m_req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/models", headers=headers)
+                with urllib.request.urlopen(m_req, timeout=8.0) as resp:
+                    models_body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                data_list = models_body.get("data") or []
+                if not data_list:
+                    raise RuntimeError("/v1/models returned no loaded models.")
+                model_id = str(data_list[0].get("id") or "")
+
+                # 2. Snapshot existing /metrics request keys so stale entries are never reused
+                before_keys: set = set()
+                before_ok = False
+                try:
+                    met_req = urllib.request.Request(f"http://127.0.0.1:{port}/metrics", headers=headers)
+                    with urllib.request.urlopen(met_req, timeout=3.0) as resp:
+                        met_before = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    before_ok = True
+                    for entry in met_before.get("requests") or []:
+                        ek = _metrics_req_key(entry)
+                        if ek is not None:
+                            before_keys.add(ek)
+                except Exception:
+                    before_ok = False
+
+                # 3. Stream a short deterministic prompt
+                payload = {
+                    "model": model_id,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Count from 1 to 25 separated by commas. Output only the numbers.",
+                        }
+                    ],
+                    "max_tokens": 96,
+                    "temperature": 0,
+                    "stream": True,
+                }
+                c_headers = dict(headers)
+                c_headers["Content-Type"] = "application/json"
+                c_headers["Accept"] = "text/event-stream"
+                c_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=c_headers,
+                    method="POST",
+                )
+                t_start = time.perf_counter()
+                with urllib.request.urlopen(c_req, timeout=90.0) as resp:
+                    parsed = _parse_quick_test_sse(resp, t_start)
+
+                ttft_s = float(parsed["ttft_s"])
+                tg_tps = float(parsed["tg_tps"])
+                pp_tps = parsed["pp_tps"]
+
+                # 4. Prefer engine-reported speeds from /metrics ONLY when a genuinely new request appeared
+                try:
+                    met_req = urllib.request.Request(f"http://127.0.0.1:{port}/metrics", headers=headers)
+                    with urllib.request.urlopen(met_req, timeout=3.0) as resp:
+                        met_after = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    new_entry = _select_new_metrics_entry(
+                        met_after.get("requests") or [],
+                        before_keys,
+                        before_ok,
+                        expected_path="/v1/chat/completions",
+                    )
+                    if new_entry is not None:
+                        eng_tg, eng_pp = _extract_metrics_speeds(new_entry)
+                        if eng_tg is not None:
+                            tg_tps = eng_tg
+                        if eng_pp is not None:
+                            pp_tps = eng_pp
+                except Exception:
+                    pass
+
+                result = {
+                    "model_id": model_id,
+                    "ttft_s": ttft_s,
+                    "tg_tps": tg_tps,
+                    "pp_tps": pp_tps,
+                    "auth_used": bool(key),
+                    "cfg_name": cfg_name,
+                    "cfg_data": cfg_data,
+                }
+                self.root.after(0, lambda r=result: self._on_quick_test_done(r))
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8", errors="replace") if exc.fp is not None else ""
+                hint = " (check API key)" if exc.code in (401, 403) else ""
+                self.root.after(0, lambda m=f"HTTP {exc.code}{hint}: {raw[:300] or exc.reason}": self._on_quick_test_error(m))
+            except Exception as exc:
+                self.root.after(0, lambda m=str(exc): self._on_quick_test_error(m))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_quick_test_done(self, res: dict) -> None:
+        self.quick_test_running = False
+        self.quick_test_btn.configure(state=tk.NORMAL, text="⚡ Quick Test")
+        tg = float(res["tg_tps"])
+        pp = res.get("pp_tps")
+        ttft = float(res["ttft_s"])
+        model_id = str(res["model_id"])
+        pp_txt = f"{float(pp):.0f} tok/s" if isinstance(pp, (int, float)) and pp > 0 else "N/A"
+        auth_txt = "API key sent" if res.get("auth_used") else "local (no key)"
+
+        saved_msg = ""
+        calibrated = False
+        if res.get("cfg_name") and isinstance(res.get("cfg_data"), dict):
+            save_speed_calibration(
+                res["cfg_name"],
+                res["cfg_data"],
+                tg_tps=tg,
+                pp_tps=pp,
+                ttft_s=ttft,
+                model_id=model_id,
+            )
+            saved_msg = f"\nSaved calibration for {res['cfg_name']}."
+            calibrated = True
+            self._refresh_profile_summary()
+        else:
+            saved_msg = "\nCalibration not saved (server not launched from Basalt Manager)."
+
+        summary = (
+            f"Model: {model_id}\n"
+            f"Auth: {auth_txt}\n"
+            f"TTFT: {ttft:.2f}s\n"
+            f"Prefill (pp): {pp_txt}\n"
+            f"Decode (tg): {tg:.1f} tok/s"
+            f"{saved_msg}"
+        )
+        self._append_log(
+            f"[quick-test] Model={model_id} · TTFT={ttft:.2f}s · pp={pp_txt} · tg={tg:.1f} tok/s"
+            f"{' · calibrated' if calibrated else ' · not calibrated (external server)'}\n"
+        )
+        messagebox.showinfo("Quick Test & Calibration", summary, parent=self.root)
+
+    def _on_quick_test_error(self, msg: str) -> None:
+        self.quick_test_running = False
+        self.quick_test_btn.configure(state=tk.NORMAL, text="⚡ Quick Test")
+        self._append_log(f"[quick-test] Failed: {msg}\n")
+        messagebox.showwarning(
+            "Quick Test Failed",
+            f"Could not complete Quick Test:\n\n{msg}\n\nEnsure Basalt is started and READY.",
+            parent=self.root,
+        )
+
+    def _ensure_tray_icon(self) -> None:
+        if sys.platform != "win32" or self.tray_icon is not None:
+            return
+        self.tray_icon = Win32TrayIcon(
+            tooltip=f"{APP_NAME} · {self.last_badge_text}",
+            dispatch_cb=lambda fn: self.root.after(0, fn),
+            on_show=self._show_from_tray,
+            on_start=self._start_server,
+            on_stop=self._stop_server,
+            on_restart=self._restart_server,
+            on_sleep_wake=self._toggle_sleep_wake,
+            on_webui=self._open_webui,
+            on_quit=lambda: self._on_close(force_quit=True),
+            is_asleep_cb=lambda: self.is_asleep,
+        )
+        self.tray_icon.start()
+
+    def _hide_to_tray(self) -> None:
+        if sys.platform != "win32":
+            self.root.iconify()
+            return
+        self._ensure_tray_icon()
+        self.in_tray = True
+        self.root.withdraw()
+
+    def _show_from_tray(self) -> None:
+        self.in_tray = False
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+        if not self.hw_poll_inflight and not self.stopping:
+            self.hw_poll_inflight = True
+
+            def _worker() -> None:
+                try:
+                    stats = probe_live_hardware_stats()
+                    self.root.after(0, lambda s=stats: self._apply_hw_stats(s))
+                finally:
+                    self.hw_poll_inflight = False
+
+            threading.Thread(target=_worker, daemon=True).start()
 
     def _poll_metrics_tick(self) -> None:
         if self.stopping:
@@ -5409,7 +6731,13 @@ class BasaltManagerApp:
 
         state = str(live.get("state") or "idle").upper()
         suffix = "" if managed else " (EXT)"
-        if state == "GENERATING":
+        asleep_flag = bool(eng.get("asleep")) or state in ("ASLEEP", "SLEEPING")
+        if asleep_flag != self.is_asleep:
+            self.is_asleep = asleep_flag
+            self._update_sleep_btn()
+        if asleep_flag:
+            self._set_badge(f"SLEEPING{suffix}", AMBER)
+        elif state == "GENERATING":
             self._set_badge(f"GENERATING{suffix}", GREEN)
         elif state in ("LOADING", "STARTING"):
             self._set_badge(f"LOADING{suffix}", AMBER)
@@ -5450,24 +6778,38 @@ class BasaltManagerApp:
             self.metric_vars["ctx"].set("—")
 
     def _apply_offline(self) -> None:
+        if self.is_asleep:
+            self.is_asleep = False
+            self._update_sleep_btn()
         if self.proc is not None and self.proc.poll() is None:
             self._set_badge("STARTING...", AMBER)
         else:
+            self.running_cfg_name = None
+            self.running_cfg_data = None
             self._set_badge("STOPPED", MUTED)
             for v in self.metric_vars.values():
                 v.set("—")
 
-    def _on_close(self) -> None:
+    def _on_close(self, force_quit: bool = False) -> None:
+        if not force_quit and self.minimize_to_tray_var.get() and sys.platform == "win32":
+            self._hide_to_tray()
+            return
+        if self.in_tray:
+            self._show_from_tray()
         if self.proc is not None and self.proc.poll() is None:
             ans = messagebox.askyesnocancel(
                 "Basalt Server Running",
                 "Stop the Basalt server before closing Basalt Manager?",
+                parent=self.root,
             )
             if ans is None:
                 return
             if ans:
                 self._stop_server()
         self.stopping = True
+        if self.tray_icon is not None:
+            self.tray_icon.stop()
+            self.tray_icon = None
         self.root.destroy()
 
 
