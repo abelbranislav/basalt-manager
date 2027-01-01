@@ -210,6 +210,7 @@ class ManagerUpdaterDialog(tk.Toplevel):
             return
 
         is_frozen = bool(getattr(sys, "frozen", False))
+        asked_server_prompt = False
         if is_frozen:
             stop_server = False
             if self.app.proc is not None and self.app.proc.poll() is None:
@@ -221,6 +222,7 @@ class ManagerUpdaterDialog(tk.Toplevel):
                 )
                 if ans is None:
                     return
+                asked_server_prompt = True
                 stop_server = bool(ans)
             dest_dir = state.EXE_DIR
         else:
@@ -312,7 +314,12 @@ class ManagerUpdaterDialog(tk.Toplevel):
                     tf.write(script_text)
                     cmd_path = Path(tf.name)
 
-                self.after(0, lambda c=cmd_path, st=stop_server: self._launch_swap_and_exit(c, st))
+                self.after(
+                    0,
+                    lambda c=cmd_path, d=dl_path, st=stop_server, asked=asked_server_prompt: self._launch_swap_and_exit(
+                        c, d, st, asked
+                    ),
+                )
             except Exception as exc:
                 try:
                     dl_path.unlink(missing_ok=True)
@@ -340,9 +347,37 @@ class ManagerUpdaterDialog(tk.Toplevel):
         self.progress_var.set(f"Update failed: {err}")
         messagebox.showerror("Update Failed", err, parent=self)
 
-    def _launch_swap_and_exit(self, cmd_path: Path, stop_server: bool) -> None:
-        if stop_server and self.app.proc is not None and self.app.proc.poll() is None:
-            self.app._stop_server()
+    def _launch_swap_and_exit(
+        self,
+        cmd_path: Path,
+        dl_path: Path,
+        stop_server: bool,
+        asked_server_prompt: bool,
+    ) -> None:
+        server_running = self.app.proc is not None and self.app.proc.poll() is None
+        if server_running:
+            if stop_server:
+                self.app._stop_server()
+            elif not asked_server_prompt:
+                ans = messagebox.askyesnocancel(
+                    "Server Running",
+                    "A Basalt server started while downloading the update.\n\n"
+                    "Stop the running Basalt server before restarting Basalt Manager?",
+                    parent=self,
+                )
+                if ans is None:
+                    for tmp in (cmd_path, dl_path):
+                        try:
+                            tmp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    self.busy = False
+                    self.check_btn.configure(state=tk.NORMAL)
+                    self.apply_btn.configure(state=tk.NORMAL)
+                    self.progress_var.set("Update cancelled.")
+                    return
+                if ans:
+                    self.app._stop_server()
         try:
             subprocess.Popen(
                 ["cmd.exe", "/c", str(cmd_path)],

@@ -327,6 +327,72 @@ requires-dist = [
         )
         self.assertIsNotNone(icon)
 
+    def test_probe_hardware_no_fake_gpus(self) -> None:
+        from unittest import mock
+
+        with mock.patch("subprocess.check_output", side_effect=FileNotFoundError("nvidia-smi missing")):
+            hw = hardware.probe_hardware_memory()
+        self.assertEqual(hw["gpus"], {})
+        self.assertEqual(hardware.format_gpu_banner(hw), "No NVIDIA GPU detected")
+
+        cfg = {
+            "version": 2,
+            "models": [{"model": "models/test.basalt", "gpu": "0", "max-context": 32768, "kv": "int8", "max-running": 1}],
+            "engine": {"vram-reserve-mib": 900, "ram-reserve-mib": 2048},
+        }
+        mem = hardware.estimate_profile_memory(cfg, hw)
+        self.assertEqual(mem["status"], "warn")
+        self.assertEqual(mem["vram_usable_gib"], 0.0)
+        self.assertIn("NO NVIDIA GPU DETECTED", mem["headline"])
+
+    def test_estimate_memory_missing_gpu_index(self) -> None:
+        cfg = {
+            "version": 2,
+            "models": [{
+                "model": "models/test.basalt",
+                "gpu": "0,1",
+                "gpu-mode": "peer",
+                "max-context": 32768,
+                "kv": "int8",
+                "max-running": 1,
+            }],
+            "engine": {"vram-reserve-mib": 900, "peer-reserve-mib": 600, "ram-reserve-mib": 2048},
+        }
+        hw = {
+            "gpus": {0: {"name": "Test GPU 0", "total_gib": 16.0, "free_gib": 15.0}},
+            "ram_total_gib": 64.0,
+            "ram_avail_gib": 48.0,
+            "disk_free_gib": 200.0,
+        }
+        mem = hardware.estimate_profile_memory(cfg, hw)
+        self.assertEqual(mem["status"], "error")
+        self.assertTrue(any("Peer GPU 1 not detected" in e for e in mem["errors"]), mem["errors"])
+
+    def test_force_quit_bypasses_prompts(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from basalt_manager import app as app_mod
+
+        events: list[str] = []
+        dummy = SimpleNamespace(
+            minimize_to_tray_var=SimpleNamespace(get=lambda: True),
+            in_tray=True,
+            proc=SimpleNamespace(poll=lambda: None),
+            stopping=False,
+            tray_icon=SimpleNamespace(stop=lambda: events.append("tray_stop")),
+            root=SimpleNamespace(destroy=lambda: events.append("root_destroy")),
+            _hide_to_tray=lambda: events.append("hide_to_tray"),
+            _show_from_tray=lambda: events.append("show_from_tray"),
+            _stop_server=lambda: events.append("stop_server"),
+        )
+        with mock.patch.object(app_mod.messagebox, "askyesnocancel", side_effect=AssertionError("prompt must not be shown")):
+            app_mod.BasaltManagerApp._on_close(dummy, force_quit=True)
+
+        self.assertTrue(dummy.stopping)
+        self.assertIsNone(dummy.tray_icon)
+        self.assertEqual(events, ["tray_stop", "root_destroy"])
+
 
 if __name__ == "__main__":
     unittest.main()

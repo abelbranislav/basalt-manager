@@ -71,7 +71,7 @@ def probe_hardware_memory() -> dict:
             ["nvidia-smi", "--query-gpu=index,name,memory.total,memory.free", "--format=csv,noheader,nounits"],
             text=True,
             timeout=5,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
         for line in out.strip().splitlines():
             parts = [p.strip() for p in line.split(",")]
@@ -84,11 +84,6 @@ def probe_hardware_memory() -> dict:
                 }
     except Exception:
         pass
-    if not gpus:
-        gpus = {
-            0: {"name": "GPU 0", "total_gib": 16.0, "free_gib": 15.5},
-            1: {"name": "GPU 1", "total_gib": 12.0, "free_gib": 11.0},
-        }
 
     _ram_used_gib, ram_total_gib, ram_avail_gib = probe_system_ram_gib()
 
@@ -236,13 +231,7 @@ def estimate_profile_memory(cfg_data: dict, hw: dict) -> dict:
     can_spill = bool(meta["experts_can_spill_ram"])
     slot_vram_gib = max(0, slots - 1) * float(meta.get("slot_state_gib", 0.1)) + (0.35 if slots > 1 else 0.0)
 
-    gpus = hw["gpus"]
-    main_id = gpu_ids[0]
-    main_gpu = gpus.get(main_id, {"name": f"GPU {main_id}", "total_gib": 12.0})
-    main_total = float(main_gpu["total_gib"])
-    # Display GPU overhead note (~0.7 GiB typical DWM/Windows when idle)
-    main_usable = max(0.5, main_total - vram_res_gib)
-
+    gpus = hw.get("gpus") or {}
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -252,69 +241,97 @@ def estimate_profile_memory(cfg_data: dict, hw: dict) -> dict:
         warnings.append(f"Context {ctx:,} exceeds native {meta['max_context']:,} for {meta['alias']}.")
 
     vram_used_gib = 0.0
-    vram_usable_gib = main_usable
+    vram_usable_gib = 0.0
     ram_spilled_experts_gib = 0.0
-    vram_expert_pct = 100.0
+    vram_expert_pct = 0.0
+    no_gpu_detected = not gpus
 
-    if mode is None:
-        # Single GPU
-        fixed_vram = dense_gib + kv_vram_gib + slot_vram_gib + (0.0 if can_spill else experts_gib)
-        if fixed_vram > main_usable:
-            errors.append(
-                f"VRAM OVERFLOW on GPU {main_id} ({main_gpu['name']}): needs {fixed_vram:.1f} GiB, only {main_usable:.1f} GiB usable (after {vram_res_gib:.1f} GiB reserve)."
-            )
-            vram_used_gib = fixed_vram
-            ram_spilled_experts_gib = experts_gib if can_spill else 0.0
-            vram_expert_pct = 0.0 if experts_gib > 0 else 100.0
-        else:
-            exp_room = max(0.0, main_usable - fixed_vram)
-            gpu_exp = min(experts_gib, exp_room) if can_spill else 0.0
-            ram_spilled_experts_gib = max(0.0, experts_gib - gpu_exp) if can_spill else 0.0
-            vram_used_gib = fixed_vram + gpu_exp
-            vram_expert_pct = (gpu_exp / experts_gib * 100.0) if (can_spill and experts_gib > 0) else 100.0
-    elif mode == "peer":
-        # Main GPU must hold dense + KV + slots; both GPUs pool remaining room for experts
-        main_fixed = dense_gib + kv_vram_gib + slot_vram_gib + (0.0 if can_spill else experts_gib)
-        peer_ids = gpu_ids[1:]
-        peer_usable_total = 0.0
-        for pid in peer_ids:
-            pg = gpus.get(pid, {"name": f"GPU {pid}", "total_gib": 16.0})
-            peer_usable_total += max(0.0, float(pg["total_gib"]) - peer_res_gib - 0.35)
-        vram_usable_gib = main_usable + peer_usable_total
-
-        if main_fixed > main_usable:
-            errors.append(
-                f"MAIN GPU OVERFLOW on GPU {main_id} ({main_gpu['name']}): dense+KV+slots need {main_fixed:.1f} GiB, only {main_usable:.1f} GiB usable. Enable RAM KV Streaming or lower context/KV."
-            )
-            main_exp_room = 0.0
-        else:
-            main_exp_room = max(0.0, main_usable - main_fixed)
-
-        gpu_exp = min(experts_gib, main_exp_room + peer_usable_total) if can_spill else 0.0
-        ram_spilled_experts_gib = max(0.0, experts_gib - gpu_exp) if can_spill else 0.0
-        vram_used_gib = main_fixed + gpu_exp
-        vram_expert_pct = (gpu_exp / experts_gib * 100.0) if (can_spill and experts_gib > 0) else 100.0
+    if no_gpu_detected:
+        warnings.append("No NVIDIA GPU detected via nvidia-smi — VRAM capacity cannot be verified.")
     else:
-        # Split mode: weights + KV + experts divide proportionally across listed GPUs
-        total_usable = 0.0
-        for gid in gpu_ids:
-            gg = gpus.get(gid, {"name": f"GPU {gid}", "total_gib": 12.0})
-            total_usable += max(0.5, float(gg["total_gib"]) - vram_res_gib)
-        vram_usable_gib = total_usable
-        fixed_vram = dense_gib + kv_vram_gib + slot_vram_gib + (0.0 if can_spill else experts_gib)
-        if fixed_vram > total_usable:
-            errors.append(
-                f"VRAM OVERFLOW across split GPUs ({gpu_str}): needs {fixed_vram:.1f} GiB, only {total_usable:.1f} GiB usable."
-            )
-            vram_used_gib = fixed_vram
-            ram_spilled_experts_gib = experts_gib if can_spill else 0.0
-            vram_expert_pct = 0.0 if experts_gib > 0 else 100.0
+        avail_list = ", ".join(str(i) for i in sorted(gpus.keys()))
+        main_id = gpu_ids[0]
+        main_gpu = gpus.get(main_id)
+        if main_gpu is None:
+            errors.append(f"GPU {main_id} not detected (available: {avail_list}).")
+            main_total = 0.0
+            main_name = f"GPU {main_id} (missing)"
+            main_usable = 0.0
         else:
-            exp_room = max(0.0, total_usable - fixed_vram)
-            gpu_exp = min(experts_gib, exp_room) if can_spill else 0.0
+            main_total = float(main_gpu["total_gib"])
+            main_name = str(main_gpu["name"])
+            main_usable = max(0.5, main_total - vram_res_gib)
+        vram_usable_gib = main_usable
+        vram_expert_pct = 100.0
+
+        if mode is None:
+            # Single GPU
+            fixed_vram = dense_gib + kv_vram_gib + slot_vram_gib + (0.0 if can_spill else experts_gib)
+            if fixed_vram > main_usable:
+                if main_gpu is not None:
+                    errors.append(
+                        f"VRAM OVERFLOW on GPU {main_id} ({main_name}): needs {fixed_vram:.1f} GiB, only {main_usable:.1f} GiB usable (after {vram_res_gib:.1f} GiB reserve)."
+                    )
+                vram_used_gib = fixed_vram
+                ram_spilled_experts_gib = experts_gib if can_spill else 0.0
+                vram_expert_pct = 0.0 if experts_gib > 0 else 100.0
+            else:
+                exp_room = max(0.0, main_usable - fixed_vram)
+                gpu_exp = min(experts_gib, exp_room) if can_spill else 0.0
+                ram_spilled_experts_gib = max(0.0, experts_gib - gpu_exp) if can_spill else 0.0
+                vram_used_gib = fixed_vram + gpu_exp
+                vram_expert_pct = (gpu_exp / experts_gib * 100.0) if (can_spill and experts_gib > 0) else 100.0
+        elif mode == "peer":
+            # Main GPU must hold dense + KV + slots; both GPUs pool remaining room for experts
+            main_fixed = dense_gib + kv_vram_gib + slot_vram_gib + (0.0 if can_spill else experts_gib)
+            peer_ids = gpu_ids[1:]
+            peer_usable_total = 0.0
+            for pid in peer_ids:
+                pg = gpus.get(pid)
+                if pg is None:
+                    errors.append(f"Peer GPU {pid} not detected (available: {avail_list}).")
+                    continue
+                peer_usable_total += max(0.0, float(pg["total_gib"]) - peer_res_gib - 0.35)
+            vram_usable_gib = main_usable + peer_usable_total
+
+            if main_fixed > main_usable:
+                if main_gpu is not None:
+                    errors.append(
+                        f"MAIN GPU OVERFLOW on GPU {main_id} ({main_name}): dense+KV+slots need {main_fixed:.1f} GiB, only {main_usable:.1f} GiB usable. Enable RAM KV Streaming or lower context/KV."
+                    )
+                main_exp_room = 0.0
+            else:
+                main_exp_room = max(0.0, main_usable - main_fixed)
+
+            gpu_exp = min(experts_gib, main_exp_room + peer_usable_total) if can_spill else 0.0
             ram_spilled_experts_gib = max(0.0, experts_gib - gpu_exp) if can_spill else 0.0
-            vram_used_gib = fixed_vram + gpu_exp
+            vram_used_gib = main_fixed + gpu_exp
             vram_expert_pct = (gpu_exp / experts_gib * 100.0) if (can_spill and experts_gib > 0) else 100.0
+        else:
+            # Split mode: weights + KV + experts divide proportionally across listed GPUs
+            total_usable = 0.0
+            for gid in gpu_ids:
+                gg = gpus.get(gid)
+                if gg is None:
+                    errors.append(f"GPU {gid} not detected (available: {avail_list}).")
+                    continue
+                total_usable += max(0.5, float(gg["total_gib"]) - vram_res_gib)
+            vram_usable_gib = total_usable
+            fixed_vram = dense_gib + kv_vram_gib + slot_vram_gib + (0.0 if can_spill else experts_gib)
+            if fixed_vram > total_usable:
+                if total_usable > 0.0:
+                    errors.append(
+                        f"VRAM OVERFLOW across split GPUs ({gpu_str}): needs {fixed_vram:.1f} GiB, only {total_usable:.1f} GiB usable."
+                    )
+                vram_used_gib = fixed_vram
+                ram_spilled_experts_gib = experts_gib if can_spill else 0.0
+                vram_expert_pct = 0.0 if experts_gib > 0 else 100.0
+            else:
+                exp_room = max(0.0, total_usable - fixed_vram)
+                gpu_exp = min(experts_gib, exp_room) if can_spill else 0.0
+                ram_spilled_experts_gib = max(0.0, experts_gib - gpu_exp) if can_spill else 0.0
+                vram_used_gib = fixed_vram + gpu_exp
+                vram_expert_pct = (gpu_exp / experts_gib * 100.0) if (can_spill and experts_gib > 0) else 100.0
 
     # System RAM estimate
     ple_ram_gib = float(meta.get("ple_gib", 0.0)) if ple_io == "ram" else 0.0
@@ -383,12 +400,15 @@ def estimate_profile_memory(cfg_data: dict, hw: dict) -> dict:
             )
 
     status = "error" if errors else ("warn" if warnings else "ok")
-    icon = "✗ WON'T FIT" if status == "error" else ("⚠ TIGHT / SPILL" if status == "warn" else "✓ FITS")
-    exp_txt = f" · {vram_expert_pct:.0f}% experts in VRAM" if (can_spill and experts_gib > 0) else ""
-    headline = (
-        f"{icon}  |  VRAM: ~{vram_used_gib:.1f} / {vram_usable_gib:.1f} GiB usable{exp_txt}  ·  "
-        f"RAM: ~{ram_used_gib:.1f} / {ram_total_gib:.0f} GiB"
-    )
+    if no_gpu_detected and not errors:
+        headline = f"⚠ NO NVIDIA GPU DETECTED  |  RAM: ~{ram_used_gib:.1f} / {ram_total_gib:.0f} GiB"
+    else:
+        icon = "✗ WON'T FIT" if status == "error" else ("⚠ TIGHT / SPILL" if status == "warn" else "✓ FITS")
+        exp_txt = f" · {vram_expert_pct:.0f}% experts in VRAM" if (can_spill and experts_gib > 0) else ""
+        headline = (
+            f"{icon}  |  VRAM: ~{vram_used_gib:.1f} / {vram_usable_gib:.1f} GiB usable{exp_txt}  ·  "
+            f"RAM: ~{ram_used_gib:.1f} / {ram_total_gib:.0f} GiB"
+        )
     return {
         "status": status,
         "headline": headline,

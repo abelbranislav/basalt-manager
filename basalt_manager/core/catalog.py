@@ -517,7 +517,7 @@ def auto_create_model_profiles(
     else:
         single_gpu_str = "0"
         dual_gpu_str = "0"
-        total_vram_gib = 16.0
+        total_vram_gib = 0.0
 
     ram_gib = float(hw.get("ram_total_gib") or 32.0)
     size_gib = float(meta.get("size_gib") or 32.0)

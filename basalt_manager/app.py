@@ -1406,7 +1406,7 @@ class BasaltManagerApp:
             on_restart=self._restart_server,
             on_sleep_wake=self._toggle_sleep_wake,
             on_webui=self._open_webui,
-            on_quit=lambda: self._on_close(force_quit=True),
+            on_quit=lambda: self._on_close(bypass_tray=True),
             is_asleep_cb=lambda: self.is_asleep,
         )
         self.tray_icon.start()
@@ -1523,22 +1523,23 @@ class BasaltManagerApp:
             for v in self.metric_vars.values():
                 v.set("—")
 
-    def _on_close(self, force_quit: bool = False) -> None:
-        if not force_quit and self.minimize_to_tray_var.get() and sys.platform == "win32":
+    def _on_close(self, force_quit: bool = False, bypass_tray: bool = False) -> None:
+        if not force_quit and not bypass_tray and self.minimize_to_tray_var.get() and sys.platform == "win32":
             self._hide_to_tray()
             return
-        if self.in_tray:
-            self._show_from_tray()
-        if self.proc is not None and self.proc.poll() is None:
-            ans = messagebox.askyesnocancel(
-                "Basalt Server Running",
-                "Stop the Basalt server before closing Basalt Manager?",
-                parent=self.root,
-            )
-            if ans is None:
-                return
-            if ans:
-                self._stop_server()
+        if not force_quit:
+            if self.in_tray:
+                self._show_from_tray()
+            if self.proc is not None and self.proc.poll() is None:
+                ans = messagebox.askyesnocancel(
+                    "Basalt Server Running",
+                    "Stop the Basalt server before closing Basalt Manager?",
+                    parent=self.root,
+                )
+                if ans is None:
+                    return
+                if ans:
+                    self._stop_server()
         self.stopping = True
         if self.tray_icon is not None:
             self.tray_icon.stop()
