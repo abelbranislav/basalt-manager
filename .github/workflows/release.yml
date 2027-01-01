@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Verify tag matches VERSION
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $tagVer = $tag.TrimStart('v')
+          $fileVer = (Get-Content .\VERSION -Raw).Trim().TrimStart('v')
+          if ($tagVer -ne $fileVer) {
+            throw "Tag $tag ($tagVer) does not match VERSION ($fileVer)"
+          }
+
+      - name: Run unit & privacy tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build portable Windows executable
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\build_portable.ps1
+
+      - name: Smoke-test portable executable
+        shell: pwsh
+        run: |
+          $ver = (Get-Content .\VERSION -Raw).Trim().TrimStart('v')
+          $exe = ".\dist\BasaltManager-v$ver-win64-portable.exe"
+          $out = Join-Path $env:TEMP "bm_release_smoke.json"
+          Remove-Item $out -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke-test",$out -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "Smoke test failed with exit code $($p.ExitCode)" }
+          $report = Get-Content $out -Raw | ConvertFrom-Json
+          if (-not $report.frozen -or $report.app_version -ne $ver -or -not $report.icon_found) {
+            throw "Smoke test validation failed: $(Get-Content $out -Raw)"
+          }
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          $exe = "dist\BasaltManager-v$ver-win64-portable.exe"
+          $sums = "dist\SHA256SUMS.txt"
+          gh release create $tag $exe $sums --title "Basalt Manager $tag" --generate-notes

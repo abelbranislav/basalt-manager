@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Syntax check
+        shell: pwsh
+        run: |
+          $files = @("basalt_manager.pyw")
+          $files += Get-ChildItem -Path basalt_manager, scripts, tests -Recurse -Filter "*.py" | ForEach-Object { $_.FullName }
+          python -m py_compile $files
+
+      - name: Run unit & privacy tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build portable Windows executable
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\build_portable.ps1
+
+      - name: Smoke-test portable executable
+        shell: pwsh
+        run: |
+          $ver = (Get-Content .\VERSION -Raw).Trim().TrimStart('v')
+          $exe = ".\dist\BasaltManager-v$ver-win64-portable.exe"
+          $out = Join-Path $env:TEMP "bm_ci_smoke.json"
+          Remove-Item $out -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke-test",$out -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "Smoke test failed with exit code $($p.ExitCode)" }
+          $report = Get-Content $out -Raw | ConvertFrom-Json
+          Write-Host (Get-Content $out -Raw)
+          if (-not $report.frozen) { throw "Expected frozen=true" }
+          if ($report.app_version -ne $ver) { throw "Expected app_version=$ver, got $($report.app_version)" }
+          if (-not $report.icon_found) { throw "Expected icon_found=true" }
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: basalt-manager-win64-portable
+          path: |
+            dist/BasaltManager-v*-win64-portable.exe
+            dist/SHA256SUMS.txt
+          retention-days: 7

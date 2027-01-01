@@ -4,6 +4,15 @@ All notable changes to **Basalt Manager** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-31
+
+### Added
+- **Modular Package Architecture** — Split the monolithic `basalt_manager.pyw` into the `basalt_manager/` package (`core/state.py`, `core/storage.py`, `core/catalog.py`, `core/hardware.py`, `core/calibration.py`, `core/updater.py`, `ui/theme.py`, `ui/tray.py`, `dialogs/`, and `app.py`), keeping `basalt_manager.pyw` as a thin backwards-compatible launcher and re-export shim.
+- **Basalt Manager Self-Updater** — Added a background release checker (`abelbranislav/basalt-manager`) and **App** header button opening `ManagerUpdaterDialog`. Downloads the portable `.exe` and `SHA256SUMS.txt` strictly from trusted GitHub HTTPS release hosts, verifies SHA-256 before applying, and swaps the running executable cleanly via a detached `.cmd` updater script (or saves it cleanly when running from source).
+- **Custom Multi-Resolution App Icon** — Generated `assets/basalt_manager.ico` (16/24/32/48/64/128/256 px) using pure Python stdlib (`scripts/generate_icon.py`), embedded it in PyInstaller builds, and applied it to all app windows and the Windows system tray icon.
+- **Automated Test Suite** — Added pure-stdlib `unittest` (and `pytest`-compatible) tests under `tests/`: `test_core.py` (version sync, semver parsing, `uv.lock` parsing, settings preservation, `set_app_dir` propagation, single/split model detection, memory/speed estimator & calibration fingerprints, SSE/metrics validation, self-updater helpers, icon asset integrity, and Windows RAM/tray checks) and `test_privacy.py` (automated secret/private-string leak check).
+- **GitHub Actions CI & Auto-Release Workflows** — Added `.github/workflows/ci.yml` (syntax check, unit/privacy tests, portable build, smoke test, artifact upload) and `.github/workflows/release.yml` (tag-triggered build, version check, and GitHub Release publication).
+
 ## [1.2.0] - 2026-12-29
 
 ### Added

@@ -6,12 +6,15 @@ root = Path.cwd()
 ver_file = root / "VERSION"
 version = ver_file.read_text(encoding="utf-8").strip().lstrip("v") if ver_file.exists() else "1.0.0"
 version_info_path = str(root / "version_info.txt") if (root / "version_info.txt").exists() else None
+icon_file = root / "assets" / "basalt_manager.ico"
+datas = [(str(icon_file), "assets")] if icon_file.exists() else []
+icon_path = str(icon_file) if icon_file.exists() else None
 
 a = Analysis(
     ["basalt_manager.pyw"],
     pathex=[str(root)],
     binaries=[],
-    datas=[],
+    datas=datas,
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -42,4 +45,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     version=version_info_path,
+    icon=icon_path,
 )
